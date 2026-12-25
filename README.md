@@ -86,4 +86,4 @@ The icon is code-drawn geometry, generated with simple shapes rather than AI ima
 
 ## License
 
-MIT. Legendary itself is a separate project under its own license; this GUI merely invokes the Legendary executable you provide.
+GPL-3.0. Legendary itself is a separate project under its own license; this GUI merely invokes the Legendary executable you provide.
