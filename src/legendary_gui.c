@@ -32,19 +32,22 @@
 #define IDC_SHORTCUT 1109
 #define IDC_THEME 1110
 #define IDC_OVERRIDE_BASE 1111
+#define IDC_ACHIEVEMENTS_ONLY 1112
 
 typedef struct {
     wchar_t title[320];
     wchar_t app[160];
     BOOL installed;
+    BOOL achievements;
 } Game;
 
-static HWND hExe, hBase, hSearch, hInstalledOnly, hOverrideBase, hList, hStatus;
+static HWND hExe, hBase, hSearch, hInstalledOnly, hAchievementsOnly, hOverrideBase, hList, hStatus;
 static BOOL overrideBaseState = TRUE;
 static wchar_t selfDirGlobal[MAX_PATH] = L"";
 static wchar_t legendaryBase[MAX_PATH] = L"";
 static BOOL darkMode = FALSE;
 static BOOL installedOnlyState = FALSE;
+static BOOL achievementsOnlyState = FALSE;
 static int themeOverride = 0; /*0 auto 1 light 2 dark*/
 static COLORREF colBg, colSurface, colText, colMuted, colAccent, colBorder;
 static HBRUSH brushBg = NULL, brushSurface = NULL;
@@ -209,14 +212,54 @@ static BOOL ContainsNoCase(const wchar_t *hay, const wchar_t *needle) {
     return FALSE;
 }
 
+
+static void ScanAchievementMetadata(void) {
+    wchar_t configDir[MAX_PATH] = L"";
+    if (!GetEnvironmentVariableW(L"LEGENDARY_CONFIG_PATH", configDir, MAX_PATH)) {
+        wchar_t home[MAX_PATH] = L"";
+        GetEnvironmentVariableW(L"USERPROFILE", home, MAX_PATH);
+        _snwprintf(configDir, MAX_PATH - 1, L"%s\\.config\\legendary", home);
+    }
+    wchar_t pattern[MAX_PATH];
+    _snwprintf(pattern, MAX_PATH - 1, L"%s\\metadata\\*.json", configDir);
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(pattern, &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        wchar_t app[160]; wcsncpy(app, fd.cFileName, 159); app[159] = 0;
+        wchar_t *dot = wcsrchr(app, L'.'); if (dot) *dot = 0;
+        int idx = -1;
+        for (int i = 0; i < gameCount; i++) if (_wcsicmp(games[i].app, app) == 0) { idx = i; break; }
+        if (idx < 0) continue;
+        wchar_t path[MAX_PATH];
+        _snwprintf(path, MAX_PATH - 1, L"%s\\metadata\\%s", configDir, fd.cFileName);
+        FILE *f = _wfopen(path, L"rb");
+        if (!f) continue;
+        fseek(f, 0, SEEK_END); long size = ftell(f); fseek(f, 0, SEEK_SET);
+        if (size <= 0 || size > 16 * 1024 * 1024) { fclose(f); continue; }
+        char *buf = malloc(size + 1);
+        if (!buf) { fclose(f); continue; }
+        size_t read = fread(buf, 1, size, f); buf[read] = 0; fclose(f);
+        char *pos = strstr(buf, "\"total_achievements\"");
+        if (pos) {
+            char *colon = strchr(pos, ':');
+            if (colon && atoi(colon + 1) > 0) games[idx].achievements = TRUE;
+        }
+        free(buf);
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+}
+
 static void RenderList(void) {
     wchar_t query[256]; GetWindowTextW(hSearch, query, 256);
     BOOL installedOnly = installedOnlyState;
     ListView_DeleteAllItems(hList);
-    int shown = 0, installedCount = 0;
+    int shown = 0, installedCount = 0, achievementCount = 0;
     for (int i = 0; i < gameCount; i++) {
         if (games[i].installed) installedCount++;
+        if (games[i].achievements) achievementCount++;
         if (installedOnly && !games[i].installed) continue;
+        if (achievementsOnlyState && !games[i].achievements) continue;
         if (!ContainsNoCase(games[i].title, query) && !ContainsNoCase(games[i].app, query)) continue;
         LVITEMW item; ZeroMemory(&item, sizeof(item));
         item.mask = LVIF_TEXT | LVIF_PARAM;
@@ -226,10 +269,11 @@ static void RenderList(void) {
         ListView_InsertItem(hList, &item);
         ListView_SetItemText(hList, shown, 1, games[i].app);
         ListView_SetItemText(hList, shown, 2, games[i].installed ? L"Yes" : L"");
+        ListView_SetItemText(hList, shown, 3, games[i].achievements ? L"Yes" : L"");
         shown++;
     }
     wchar_t status[256];
-    _snwprintf(status, 255, L"%d shown / %d games / %d installed", shown, gameCount, installedCount);
+    _snwprintf(status, 255, L"%d shown / %d games / %d installed / %d with achievements", shown, gameCount, installedCount, achievementCount);
     SetStatus(status);
 }
 
@@ -244,6 +288,7 @@ static void RefreshLibrary(HWND hwnd) {
     ParseLegendaryList(library, FALSE);
     free(library);
     if (gameCount > 1) qsort(games, gameCount, sizeof(Game), cmpGame);
+    ScanAchievementMetadata();
     RenderList();
     if (gameCount == 0) {
         MessageBoxW(hwnd, L"No games parsed. Check the legendary.exe path, then use Login / Auth and Refresh again.", L"Legendary GUI", MB_OK | MB_ICONWARNING);
@@ -488,7 +533,7 @@ static HWND MakeButton(HWND parent, const wchar_t *text, int x, int y, int w, in
 static void Layout(HWND hwnd) {
     RECT r; GetClientRect(hwnd, &r);
     int w = r.right, h = r.bottom;
-    MoveWindow(hList, 12, 122, w - 24, h - 122 - 92, TRUE);
+    MoveWindow(hList, 12, 128, w - 24, h - 128 - 92, TRUE);
     MoveWindow(hStatus, 12, h - 30, w - 24, 22, TRUE);
 }
 
@@ -537,15 +582,16 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         LoadLegendaryBase();
         MakeLabel(hwnd, L"Install games into (Legendary setting)", 460, 10, 270);
         hBase = MakeEdit(hwnd, selfDir[0] ? selfDir : legendaryBase, 460, 32, 270, IDC_BASE);
-        hOverrideBase = CreateWindowW(L"BUTTON", L"Override install folder", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 600, 72, 180, 24, hwnd, (HMENU)IDC_OVERRIDE_BASE, NULL, NULL);
+        hOverrideBase = CreateWindowW(L"BUTTON", L"Override install folder", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 460, 98, 200, 24, hwnd, (HMENU)IDC_OVERRIDE_BASE, NULL, NULL);
         MakeButton(hwnd, L"Open folder", 742, 30, 110, IDC_FOLDER);
         MakeButton(hwnd, L"Theme: Auto", 742, 70, 110, IDC_THEME);
         MakeLabel(hwnd, L"Search", 12, 74, 60);
         hSearch = MakeEdit(hwnd, L"", 76, 70, 366, IDC_SEARCH);
-        hInstalledOnly = CreateWindowW(L"BUTTON", L"Installed only", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 460, 72, 140, 24, hwnd, (HMENU)IDC_INSTALLED_ONLY, NULL, NULL);
+        hInstalledOnly = CreateWindowW(L"BUTTON", L"Installed only", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 460, 72, 125, 24, hwnd, (HMENU)IDC_INSTALLED_ONLY, NULL, NULL);
+        hAchievementsOnly = CreateWindowW(L"BUTTON", L"Achievements only", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 590, 72, 150, 24, hwnd, (HMENU)IDC_ACHIEVEMENTS_ONLY, NULL, NULL);
 
         hList = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_NOCOLUMNHEADER,
-                                12, 122, 900, 400, hwnd, (HMENU)IDC_LIST, NULL, NULL);
+                                12, 128, 900, 394, hwnd, (HMENU)IDC_LIST, NULL, NULL);
         ListView_SetExtendedListViewStyle(hList, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
         ListView_SetBkColor(hList, colSurface);
         ListView_SetTextBkColor(hList, colSurface);
@@ -558,7 +604,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         LVCOLUMNW col; ZeroMemory(&col, sizeof(col)); col.mask = LVCF_TEXT | LVCF_WIDTH;
         col.pszText = L"Game"; col.cx = 460; ListView_InsertColumn(hList, 0, &col);
         col.pszText = L"App name"; col.cx = 260; ListView_InsertColumn(hList, 1, &col);
-        col.pszText = L"Installed"; col.cx = 100; ListView_InsertColumn(hList, 2, &col);
+        col.pszText = L"Installed"; col.cx = 90; ListView_InsertColumn(hList, 2, &col);
+        col.pszText = L"Achievements"; col.cx = 110; ListView_InsertColumn(hList, 3, &col);
 
         MakeButton(hwnd, L"Refresh library", 12, 0, 140, IDC_REFRESH);
         MakeButton(hwnd, L"Login / Auth", 162, 0, 120, IDC_AUTH);
@@ -568,7 +615,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         MakeButton(hwnd, L"Uninstall", 652, 0, 110, IDC_UNINSTALL);
         MakeButton(hwnd, L"Shortcut", 772, 0, 100, IDC_SHORTCUT);
         hStatus = MakeLabel(hwnd, L"Ready. Refresh library to load games.", 12, 0, 800);
-        HWND children[] = {hExe,hBase,hSearch,hInstalledOnly,hOverrideBase,hList,hStatus,
+        HWND children[] = {hExe,hBase,hSearch,hInstalledOnly,hAchievementsOnly,hOverrideBase,hList,hStatus,
             GetDlgItem(hwnd,IDC_FOLDER),GetDlgItem(hwnd,IDC_REFRESH),GetDlgItem(hwnd,IDC_AUTH),
             GetDlgItem(hwnd,IDC_INSTALL),GetDlgItem(hwnd,IDC_LAUNCH),GetDlgItem(hwnd,IDC_UPDATE),GetDlgItem(hwnd,IDC_UNINSTALL),GetDlgItem(hwnd,IDC_SHORTCUT),GetDlgItem(hwnd,IDC_THEME),GetDlgItem(hwnd,IDC_FOLDER)};
         for (int i = 0; i < (int)(sizeof(children)/sizeof(children[0])); i++) {
@@ -612,8 +659,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         DRAWITEMSTRUCT *di = (DRAWITEMSTRUCT*)lp;
         if (di->CtlType == ODT_BUTTON) {
             wchar_t text[128]; GetWindowTextW(di->hwndItem, text, 128);
-            if (di->CtlID == IDC_INSTALLED_ONLY || di->CtlID == IDC_OVERRIDE_BASE) {
-                BOOL checked = (di->CtlID == IDC_INSTALLED_ONLY) ? installedOnlyState : overrideBaseState;
+            if (di->CtlID == IDC_INSTALLED_ONLY || di->CtlID == IDC_ACHIEVEMENTS_ONLY || di->CtlID == IDC_OVERRIDE_BASE) {
+                BOOL checked = (di->CtlID == IDC_INSTALLED_ONLY) ? installedOnlyState : (di->CtlID == IDC_ACHIEVEMENTS_ONLY) ? achievementsOnlyState : overrideBaseState;
                 FillRect(di->hDC, &di->rcItem, brushBg);
                 RECT box = {di->rcItem.left+2, di->rcItem.top+4, di->rcItem.left+22, di->rcItem.top+24};
                 HBRUSH bb = CreateSolidBrush(checked ? colAccent : colSurface);
@@ -662,6 +709,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         int id = LOWORD(wp);
         if (id == IDC_SEARCH && HIWORD(wp) == EN_CHANGE) RenderList();
         else if (id == IDC_INSTALLED_ONLY) { installedOnlyState = !installedOnlyState; InvalidateRect(hInstalledOnly,NULL,TRUE); RenderList(); }
+        else if (id == IDC_ACHIEVEMENTS_ONLY) { achievementsOnlyState = !achievementsOnlyState; InvalidateRect(hAchievementsOnly,NULL,TRUE); RenderList(); }
         else if (id == IDC_OVERRIDE_BASE) {
             overrideBaseState = !overrideBaseState;
             EnableWindow(hBase, overrideBaseState);
