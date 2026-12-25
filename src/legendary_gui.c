@@ -40,7 +40,7 @@ typedef struct {
 } Game;
 
 static HWND hExe, hBase, hSearch, hInstalledOnly, hOverrideBase, hList, hStatus;
-static BOOL overrideBaseState = FALSE;
+static BOOL overrideBaseState = TRUE;
 static wchar_t selfDirGlobal[MAX_PATH] = L"";
 static wchar_t legendaryBase[MAX_PATH] = L"";
 static BOOL darkMode = FALSE;
@@ -536,8 +536,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         wcsncpy(selfDirGlobal, selfDir, MAX_PATH - 1);
         LoadLegendaryBase();
         MakeLabel(hwnd, L"Install games into (Legendary setting)", 460, 10, 270);
-        hBase = MakeEdit(hwnd, legendaryBase, 460, 32, 270, IDC_BASE);
-        EnableWindow(hBase, FALSE);
+        hBase = MakeEdit(hwnd, selfDir[0] ? selfDir : legendaryBase, 460, 32, 270, IDC_BASE);
         hOverrideBase = CreateWindowW(L"BUTTON", L"Override install folder", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 600, 72, 180, 24, hwnd, (HMENU)IDC_OVERRIDE_BASE, NULL, NULL);
         MakeButton(hwnd, L"Open folder", 742, 30, 110, IDC_FOLDER);
         MakeButton(hwnd, L"Theme: Auto", 742, 70, 110, IDC_THEME);
