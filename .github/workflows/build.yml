@@ -32,8 +32,9 @@ jobs:
           windres legendary.rc -O coff -o legendary_res.o
           cd ..
           gcc -Os -s -mwindows -municode -fno-ident -o LegendaryGUI.exe src/legendary_gui.c src/legendary_res.o -lcomctl32 -lshell32 -lole32 -ladvapi32 -ldwmapi -luxtheme
-          Get-Item LegendaryGUI.exe | Format-List Name,Length
-          Get-FileHash LegendaryGUI.exe -Algorithm SHA256
+          gcc -Os -s -mwindows -municode -fno-ident -DWITH_DOWNLOADER -o LegendaryGUI-Downloader.exe src/legendary_gui.c src/legendary_res.o -lcomctl32 -lshell32 -lole32 -ladvapi32 -ldwmapi -luxtheme -lwininet -lbcrypt
+          Get-Item LegendaryGUI.exe,LegendaryGUI-Downloader.exe | Format-List Name,Length
+          Get-FileHash LegendaryGUI.exe,LegendaryGUI-Downloader.exe -Algorithm SHA256
 
       - name: Upload to release
         shell: pwsh
@@ -44,6 +45,12 @@ jobs:
           if (-not $tag) { $tag = "${{ github.ref_name }}" }
           gh release view $tag *> $null
           if ($LASTEXITCODE -ne 0) {
-            gh release create $tag --title "LegendaryGUI $tag" --notes "Tiny portable Windows GUI for Legendary. Drop LegendaryGUI.exe beside legendary.exe or legendary_windows_x64.exe and run it. No installer, no config, light/dark themes, library search, install/launch/update/uninstall, desktop shortcuts. GPL-3.0."
+            gh release create $tag --title "LegendaryGUI $tag" --notes "Tiny portable Windows GUI for Legendary.
+
+**Which file?**
+- LegendaryGUI.exe: default offline GUI, no network code of its own. Use this if you already have Legendary.
+- LegendaryGUI-Downloader.exe: same GUI plus an Update Legendary button that downloads legendary_windows_x64.exe from Legendary official GitHub Releases into the current folder, only when clicked and confirmed, with SHA-256 verification and .bak backup.
+
+Features: install-folder override (checked by default, uncheck to obey Legendary install_dir), achievements-only filter from Legendary local metadata, library search, install/launch/update/uninstall, desktop shortcuts, light/dark themes. GPL-3.0."
           }
-          gh release upload $tag LegendaryGUI.exe --clobber
+          gh release upload $tag LegendaryGUI.exe LegendaryGUI-Downloader.exe --clobber

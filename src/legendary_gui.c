@@ -33,6 +33,7 @@
 #define IDC_THEME 1110
 #define IDC_OVERRIDE_BASE 1111
 #define IDC_ACHIEVEMENTS_ONLY 1112
+#define IDC_DOWNLOAD_LEGENDARY 1113
 
 typedef struct {
     wchar_t title[320];
@@ -450,6 +451,142 @@ static void FindIconExeRecursive(const wchar_t *dir, int depth, wchar_t *best, u
 }
 
 
+#ifdef WITH_DOWNLOADER
+#include <wininet.h>
+#include <bcrypt.h>
+static BOOL HttpGet(const wchar_t *url, char **out, DWORD *outLen) {
+    HINTERNET net = InternetOpenW(L"LegendaryGUI-Downloader", INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL, 0);
+    if (!net) return FALSE;
+    const wchar_t *headers = L"Accept: application/vnd.github+json\r\nUser-Agent: LegendaryGUI-Downloader\r\n";
+    HINTERNET req = InternetOpenUrlW(net, url, headers, (DWORD)-1L, INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE | INTERNET_FLAG_SECURE, 0);
+    if (!req) { InternetCloseHandle(net); return FALSE; }
+    DWORD cap = 1 << 20, len = 0;
+    char *buf = malloc(cap);
+    if (!buf) { InternetCloseHandle(req); InternetCloseHandle(net); return FALSE; }
+    for (;;) {
+        if (len + 65536 > cap) { cap *= 2; char *nb = realloc(buf, cap); if (!nb) { free(buf); InternetCloseHandle(req); InternetCloseHandle(net); return FALSE; } buf = nb; }
+        DWORD read = 0;
+        if (!InternetReadFile(req, buf + len, 65536, &read)) { free(buf); InternetCloseHandle(req); InternetCloseHandle(net); return FALSE; }
+        if (read == 0) break;
+        len += read;
+    }
+    InternetCloseHandle(req); InternetCloseHandle(net);
+    buf[len] = 0; *out = buf; *outLen = len;
+    return TRUE;
+}
+static BOOL JsonStringAfter(const char *start, const char *key, wchar_t *out, size_t cap) {
+    const char *p = strstr(start, key);
+    if (!p) return FALSE;
+    p = strchr(p + strlen(key), ':');
+    if (!p) return FALSE;
+    p++;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (*p != '"') return FALSE;
+    p++;
+    size_t n = 0;
+    while (*p && *p != '"' && n + 1 < cap) {
+        if (*p == '\\' && p[1]) p++;
+        out[n++] = (wchar_t)(unsigned char)*p++;
+    }
+    out[n] = 0;
+    return n > 0;
+}
+static BOOL Sha256File(const wchar_t *path, wchar_t *hex, size_t cap) {
+    BCRYPT_ALG_HANDLE alg = NULL; BCRYPT_HASH_HANDLE hash = NULL;
+    if (!BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, NULL, 0))) return FALSE;
+    DWORD objLen = 0, dataLen = 0;
+    BCryptGetProperty(alg, BCRYPT_OBJECT_LENGTH, (PUCHAR)&objLen, sizeof(objLen), &dataLen, 0);
+    PUCHAR obj = malloc(objLen);
+    BOOL ok = FALSE;
+    if (obj && BCRYPT_SUCCESS(BCryptCreateHash(alg, &hash, obj, objLen, NULL, 0, 0))) {
+        FILE *f = _wfopen(path, L"rb");
+        if (f) {
+            unsigned char buf[65536]; size_t n;
+            ok = TRUE;
+            while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+                if (!BCRYPT_SUCCESS(BCryptHashData(hash, buf, (ULONG)n, 0))) { ok = FALSE; break; }
+            }
+            fclose(f);
+            unsigned char digest[32];
+            if (ok && BCRYPT_SUCCESS(BCryptFinishHash(hash, digest, 32, 0))) {
+                const wchar_t *digits = L"0123456789abcdef";
+                if (cap > 64) {
+                    for (int i = 0; i < 32; i++) { hex[i*2] = digits[digest[i] >> 4]; hex[i*2+1] = digits[digest[i] & 15]; }
+                    hex[64] = 0;
+                } else ok = FALSE;
+            } else ok = FALSE;
+        }
+    }
+    if (hash) BCryptDestroyHash(hash);
+    free(obj);
+    BCryptCloseAlgorithmProvider(alg, 0);
+    return ok;
+}
+static void DownloadLegendary(HWND hwnd) {
+    SetStatus(L"Checking latest Legendary release on GitHub...");
+    UpdateWindow(hStatus);
+    char *json = NULL; DWORD jsonLen = 0;
+    if (!HttpGet(L"https://api.github.com/repos/legendary-gl/legendary/releases/latest", &json, &jsonLen)) {
+        MessageBoxW(hwnd, L"Could not reach GitHub latest-release API.", L"LegendaryGUI Downloader", MB_OK | MB_ICONERROR);
+        return;
+    }
+    wchar_t tag[128] = L"", url[2048] = L"", digest[256] = L"";
+    JsonStringAfter(json, "\"tag_name\"", tag, 128);
+    char *asset = strstr(json, "\"legendary_windows_x64.exe\"");
+    BOOL found = asset && JsonStringAfter(asset, "\"browser_download_url\"", url, 2048);
+    if (asset) JsonStringAfter(asset, "\"digest\"", digest, 256);
+    free(json);
+    if (!found) {
+        MessageBoxW(hwnd, L"Latest Legendary release has no legendary_windows_x64.exe asset.", L"LegendaryGUI Downloader", MB_OK | MB_ICONERROR);
+        return;
+    }
+    wchar_t msg[2600];
+    _snwprintf(msg, 2599, L"Download Legendary %s from official GitHub release?\n\n%s\n\nTarget: %s\\legendary_windows_x64.exe\nExisting file will be backed up as .bak.", tag, url, selfDirGlobal);
+    if (MessageBoxW(hwnd, msg, L"Get / Update Legendary", MB_YESNO | MB_ICONQUESTION) != IDYES) return;
+    wchar_t tmp[MAX_PATH], target[MAX_PATH], backup[MAX_PATH];
+    _snwprintf(tmp, MAX_PATH - 1, L"%s\\legendary_windows_x64.exe.download", selfDirGlobal);
+    _snwprintf(target, MAX_PATH - 1, L"%s\\legendary_windows_x64.exe", selfDirGlobal);
+    _snwprintf(backup, MAX_PATH - 1, L"%s\\legendary_windows_x64.exe.bak", selfDirGlobal);
+    SetStatus(L"Downloading Legendary...");
+    UpdateWindow(hStatus);
+    char *data = NULL; DWORD dataLen = 0;
+    if (!HttpGet(url, &data, &dataLen) || dataLen < 1024 * 1024) {
+        free(data);
+        MessageBoxW(hwnd, L"Download failed or file is suspiciously small.", L"LegendaryGUI Downloader", MB_OK | MB_ICONERROR);
+        return;
+    }
+    FILE *f = _wfopen(tmp, L"wb");
+    BOOL wrote = f && fwrite(data, 1, dataLen, f) == dataLen;
+    if (f) fclose(f);
+    free(data);
+    if (!wrote) { DeleteFileW(tmp); MessageBoxW(hwnd, L"Could not write downloaded file.", L"LegendaryGUI Downloader", MB_OK | MB_ICONERROR); return; }
+    if (wcsncmp(digest, L"sha256:", 7) == 0) {
+        wchar_t hex[80] = L"";
+        if (!Sha256File(tmp, hex, 80) || _wcsicmp(hex, digest + 7) != 0) {
+            DeleteFileW(tmp);
+            MessageBoxW(hwnd, L"SHA-256 mismatch. Download deleted, existing Legendary untouched.", L"LegendaryGUI Downloader", MB_OK | MB_ICONERROR);
+            return;
+        }
+    }
+    DeleteFileW(backup);
+    if (GetFileAttributesW(target) != INVALID_FILE_ATTRIBUTES && !MoveFileW(target, backup)) {
+        DeleteFileW(tmp);
+        MessageBoxW(hwnd, L"Could not back up existing Legendary exe. Is it running?", L"LegendaryGUI Downloader", MB_OK | MB_ICONERROR);
+        return;
+    }
+    if (!MoveFileW(tmp, target)) {
+        MoveFileW(backup, target);
+        MessageBoxW(hwnd, L"Could not install downloaded Legendary exe. Backup restored.", L"LegendaryGUI Downloader", MB_OK | MB_ICONERROR);
+        return;
+    }
+    SetWindowTextW(hExe, target);
+    wchar_t done[512];
+    _snwprintf(done, 511, L"Legendary %s downloaded and verified.\n\n%s", tag, target);
+    MessageBoxW(hwnd, done, L"LegendaryGUI Downloader", MB_OK | MB_ICONINFORMATION);
+    SetStatus(L"Legendary updated. Refresh library to continue.");
+}
+#endif
+
 static void CreateShortcutForSelected(HWND hwnd) {
     Game *g = SelectedGame();
     if (!g) { MessageBoxW(hwnd, L"Select a game first.", L"Legendary GUI", MB_OK); return; }
@@ -533,7 +670,7 @@ static HWND MakeButton(HWND parent, const wchar_t *text, int x, int y, int w, in
 static void Layout(HWND hwnd) {
     RECT r; GetClientRect(hwnd, &r);
     int w = r.right, h = r.bottom;
-    MoveWindow(hList, 12, 128, w - 24, h - 128 - 92, TRUE);
+    MoveWindow(hList, 12, 140, w - 24, h - 140 - 92, TRUE);
     MoveWindow(hStatus, 12, h - 30, w - 24, 22, TRUE);
 }
 
@@ -585,13 +722,16 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         hOverrideBase = CreateWindowW(L"BUTTON", L"Override install folder", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 460, 98, 200, 24, hwnd, (HMENU)IDC_OVERRIDE_BASE, NULL, NULL);
         MakeButton(hwnd, L"Open folder", 742, 30, 110, IDC_FOLDER);
         MakeButton(hwnd, L"Theme: Auto", 742, 70, 110, IDC_THEME);
+#ifdef WITH_DOWNLOADER
+        MakeButton(hwnd, L"Update Legendary", 742, 98, 110, IDC_DOWNLOAD_LEGENDARY);
+#endif
         MakeLabel(hwnd, L"Search", 12, 74, 60);
         hSearch = MakeEdit(hwnd, L"", 76, 70, 366, IDC_SEARCH);
         hInstalledOnly = CreateWindowW(L"BUTTON", L"Installed only", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 460, 72, 125, 24, hwnd, (HMENU)IDC_INSTALLED_ONLY, NULL, NULL);
         hAchievementsOnly = CreateWindowW(L"BUTTON", L"Achievements only", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 590, 72, 150, 24, hwnd, (HMENU)IDC_ACHIEVEMENTS_ONLY, NULL, NULL);
 
         hList = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_NOCOLUMNHEADER,
-                                12, 128, 900, 394, hwnd, (HMENU)IDC_LIST, NULL, NULL);
+                                12, 140, 900, 382, hwnd, (HMENU)IDC_LIST, NULL, NULL);
         ListView_SetExtendedListViewStyle(hList, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
         ListView_SetBkColor(hList, colSurface);
         ListView_SetTextBkColor(hList, colSurface);
@@ -617,7 +757,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         hStatus = MakeLabel(hwnd, L"Ready. Refresh library to load games.", 12, 0, 800);
         HWND children[] = {hExe,hBase,hSearch,hInstalledOnly,hAchievementsOnly,hOverrideBase,hList,hStatus,
             GetDlgItem(hwnd,IDC_FOLDER),GetDlgItem(hwnd,IDC_REFRESH),GetDlgItem(hwnd,IDC_AUTH),
-            GetDlgItem(hwnd,IDC_INSTALL),GetDlgItem(hwnd,IDC_LAUNCH),GetDlgItem(hwnd,IDC_UPDATE),GetDlgItem(hwnd,IDC_UNINSTALL),GetDlgItem(hwnd,IDC_SHORTCUT),GetDlgItem(hwnd,IDC_THEME),GetDlgItem(hwnd,IDC_FOLDER)};
+            GetDlgItem(hwnd,IDC_INSTALL),GetDlgItem(hwnd,IDC_LAUNCH),GetDlgItem(hwnd,IDC_UPDATE),GetDlgItem(hwnd,IDC_UNINSTALL),GetDlgItem(hwnd,IDC_SHORTCUT),GetDlgItem(hwnd,IDC_THEME),GetDlgItem(hwnd,IDC_FOLDER),GetDlgItem(hwnd,IDC_DOWNLOAD_LEGENDARY)};
         for (int i = 0; i < (int)(sizeof(children)/sizeof(children[0])); i++) {
             if (children[i]) SendMessageW(children[i], WM_SETFONT, (WPARAM)font, TRUE);
         }
@@ -733,6 +873,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             InvalidateRect(hwnd,NULL,TRUE);
         }
         else if (id == IDC_SHORTCUT) CreateShortcutForSelected(hwnd);
+#ifdef WITH_DOWNLOADER
+        else if (id == IDC_DOWNLOAD_LEGENDARY) DownloadLegendary(hwnd);
+#endif
         else if (id == IDC_INSTALL || id == IDC_LAUNCH || id == IDC_UPDATE || id == IDC_UNINSTALL) RunForSelected(hwnd, id);
         return 0;
     }
