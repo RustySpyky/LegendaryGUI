@@ -63,6 +63,8 @@ Shortcut creation is intentionally simple. For installed games it looks in the m
 
 ## Build
 
+GitHub Actions builds `LegendaryGUI.exe` on Windows and uploads it to the GitHub Release for each `v*` tag. The exe is not committed to source.
+
 Cross-compile from Linux with MinGW-w64:
 
 ```bash

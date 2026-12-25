@@ -1,0 +1,49 @@
+name: Build LegendaryGUI
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to upload to"
+        required: true
+        default: "v1.0.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install MinGW-w64
+        shell: pwsh
+        run: choco install mingw -y --no-progress
+
+      - name: Build
+        shell: pwsh
+        run: |
+          $env:Path = "C:\ProgramData\chocolatey\lib\mingw\tools\install\mingw64\bin;$env:Path"
+          cd src
+          windres legendary.rc -O coff -o legendary_res.o
+          cd ..
+          gcc -Os -s -mwindows -municode -fno-ident -o LegendaryGUI.exe src/legendary_gui.c src/legendary_res.o -lcomctl32 -lshell32 -lole32 -ladvapi32 -ldwmapi -luxtheme
+          Get-Item LegendaryGUI.exe | Format-List Name,Length
+          Get-FileHash LegendaryGUI.exe -Algorithm SHA256
+
+      - name: Upload to release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ github.event.inputs.tag }}"
+          if (-not $tag) { $tag = "${{ github.ref_name }}" }
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag --title "LegendaryGUI $tag" --notes "Tiny portable Windows GUI for Legendary. Drop LegendaryGUI.exe beside legendary.exe or legendary_windows_x64.exe and run it. No installer, no config, light/dark themes, library search, install/launch/update/uninstall, desktop shortcuts. GPL-3.0."
+          }
+          gh release upload $tag LegendaryGUI.exe --clobber
