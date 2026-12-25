@@ -43,17 +43,13 @@ jobs:
         run: |
           $tag = "${{ github.event.inputs.tag }}"
           if (-not $tag) { $tag = "${{ github.ref_name }}" }
+          $notesFile = "docs/releases/$tag.md"
           gh release view $tag *> $null
           if ($LASTEXITCODE -ne 0) {
-            $notes = @"
-            Tiny portable Windows GUI for Legendary.
-
-            **Which file?**
-            - LegendaryGUI.exe: default offline GUI, no network code of its own. Use this if you already have Legendary.
-            - LegendaryGUI-Downloader.exe: same GUI plus an Update Legendary button that downloads legendary_windows_x64.exe from Legendary official GitHub Releases into the current folder, only when clicked and confirmed, with SHA-256 verification and .bak backup.
-
-            Features: install-folder override (checked by default, uncheck to obey Legendary install_dir), achievements-only filter from Legendary local metadata, library search, install/launch/update/uninstall, desktop shortcuts, light/dark themes. GPL-3.0.
-            "@
-            gh release create $tag --title "LegendaryGUI $tag" --notes $notes
+            if (Test-Path $notesFile) {
+              gh release create $tag --title "LegendaryGUI $tag" --notes-file $notesFile
+            } else {
+              gh release create $tag --title "LegendaryGUI $tag" --generate-notes
+            }
           }
           gh release upload $tag LegendaryGUI.exe LegendaryGUI-Downloader.exe --clobber
