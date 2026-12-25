@@ -2,7 +2,7 @@
 
 A tiny portable Windows GUI for [Legendary](https://github.com/legendary-gl/legendary), the open-source Epic Games Launcher alternative.
 
-**One C file. Two tiny exe variants. No installer, no Electron, no Python, no config file, no saved state.**
+**One C file. Two tiny exe variants, about 50 KB and 56 KB. No installer, no Electron, no Python, no config file, no saved state.**
 
 Drop `LegendaryGUI.exe` in the same folder as `legendary.exe` or `legendary_windows_x64.exe`, double-click it, refresh your library, and install / launch / update / uninstall games without memorising app-name hashes or CLI flags.
 
