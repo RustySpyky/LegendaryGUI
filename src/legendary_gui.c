@@ -31,6 +31,7 @@
 #define IDC_BROWSE 1108
 #define IDC_SHORTCUT 1109
 #define IDC_THEME 1110
+#define IDC_OVERRIDE_BASE 1111
 
 typedef struct {
     wchar_t title[320];
@@ -38,7 +39,10 @@ typedef struct {
     BOOL installed;
 } Game;
 
-static HWND hExe, hBase, hSearch, hInstalledOnly, hList, hStatus;
+static HWND hExe, hBase, hSearch, hInstalledOnly, hOverrideBase, hList, hStatus;
+static BOOL overrideBaseState = FALSE;
+static wchar_t selfDirGlobal[MAX_PATH] = L"";
+static wchar_t legendaryBase[MAX_PATH] = L"";
 static BOOL darkMode = FALSE;
 static BOOL installedOnlyState = FALSE;
 static int themeOverride = 0; /*0 auto 1 light 2 dark*/
@@ -268,17 +272,81 @@ static void RunConsole(const wchar_t *title, const wchar_t *args) {
     ShellExecuteW(NULL, L"open", L"cmd.exe", cmd, NULL, SW_SHOWNORMAL);
 }
 
+
+static void TrimWide(wchar_t *s) {
+    wchar_t *start = s;
+    while (*start == L' ' || *start == L'\t' || *start == L'\r' || *start == L'\n') start++;
+    if (start != s) memmove(s, start, (wcslen(start) + 1) * sizeof(wchar_t));
+    size_t n = wcslen(s);
+    while (n && (s[n-1] == L' ' || s[n-1] == L'\t' || s[n-1] == L'\r' || s[n-1] == L'\n' || s[n-1] == L'"')) s[--n] = 0;
+    if (s[0] == L'"') memmove(s, s + 1, (wcslen(s)) * sizeof(wchar_t));
+}
+
+static void ExpandHome(wchar_t *path, size_t cap) {
+    wchar_t expanded[MAX_PATH];
+    if (path[0] == L'~' && (path[1] == L'\\' || path[1] == L'/' || path[1] == 0)) {
+        wchar_t home[MAX_PATH] = L"";
+        GetEnvironmentVariableW(L"USERPROFILE", home, MAX_PATH);
+        _snwprintf(expanded, MAX_PATH - 1, L"%s%s", home, path + 1);
+        wcsncpy(path, expanded, cap - 1); path[cap-1] = 0;
+    }
+    ExpandEnvironmentStringsW(path, expanded, MAX_PATH);
+    wcsncpy(path, expanded, cap - 1); path[cap-1] = 0;
+    for (wchar_t *q = path; *q; q++) if (*q == L'/') *q = L'\\';
+}
+
+static void LoadLegendaryBase(void) {
+    wchar_t home[MAX_PATH] = L"";
+    GetEnvironmentVariableW(L"USERPROFILE", home, MAX_PATH);
+    _snwprintf(legendaryBase, MAX_PATH - 1, L"%s\\Games", home);
+    wchar_t config[MAX_PATH];
+    _snwprintf(config, MAX_PATH - 1, L"%s\\.config\\legendary\\config.ini", home);
+    FILE *f = _wfopen(config, L"r, ccs=UTF-8");
+    if (!f) return;
+    wchar_t line[1024];
+    while (fgetws(line, 1024, f)) {
+        wchar_t *p = line;
+        while (*p == L' ' || *p == L'\t') p++;
+        if (_wcsnicmp(p, L"install_dir", 11) != 0) continue;
+        wchar_t *eq = wcschr(p, L'=');
+        if (!eq) continue;
+        wchar_t value[MAX_PATH];
+        wcsncpy(value, eq + 1, MAX_PATH - 1); value[MAX_PATH-1] = 0;
+        wchar_t *comment = wcschr(value, L';');
+        if (comment) *comment = 0;
+        TrimWide(value);
+        if (value[0]) {
+            wcsncpy(legendaryBase, value, MAX_PATH - 1);
+            ExpandHome(legendaryBase, MAX_PATH);
+        }
+        break;
+    }
+    fclose(f);
+}
+
+static void EffectiveBase(wchar_t *base, size_t cap) {
+    if (overrideBaseState) {
+        GetWindowTextW(hBase, base, (int)cap);
+        if (!base[0]) wcsncpy(base, selfDirGlobal, cap - 1);
+    } else {
+        wcsncpy(base, legendaryBase, cap - 1);
+    }
+    base[cap-1] = 0;
+}
+
 static void RunForSelected(HWND hwnd, int action) {
     Game *g = SelectedGame();
     if (!g) { MessageBoxW(hwnd, L"Select a game first.", L"Legendary GUI", MB_OK); return; }
     wchar_t base[MAX_PATH], args[4096] = L"", title[512] = L"";
-    GetWindowTextW(hBase, base, MAX_PATH);
+    EffectiveBase(base, MAX_PATH);
     if (action == IDC_INSTALL || action == IDC_UPDATE) {
-        CreateDirectoryW(base, NULL);
+        if (overrideBaseState) CreateDirectoryW(base, NULL);
         wcsncpy(args, L"-y install ", 4095);
         QuoteArg(args, 4096, g->app);
-        wcsncat(args, L" --base-path ", 4095 - wcslen(args));
-        QuoteArg(args, 4096, base);
+        if (overrideBaseState) {
+            wcsncat(args, L" --base-path ", 4095 - wcslen(args));
+            QuoteArg(args, 4096, base);
+        }
         wcsncat(args, L" --skip-sdl", 4095 - wcslen(args));
         _snwprintf(title, 511, L"%s %s", action == IDC_INSTALL ? L"Install" : L"Update", g->title);
     } else if (action == IDC_LAUNCH) {
@@ -342,7 +410,7 @@ static void CreateShortcutForSelected(HWND hwnd) {
     if (!g) { MessageBoxW(hwnd, L"Select a game first.", L"Legendary GUI", MB_OK); return; }
     wchar_t exe[MAX_PATH], base[MAX_PATH], desktop[MAX_PATH];
     GetWindowTextW(hExe, exe, MAX_PATH);
-    GetWindowTextW(hBase, base, MAX_PATH);
+    EffectiveBase(base, MAX_PATH);
     if (FAILED(SHGetFolderPathW(NULL, CSIDL_DESKTOPDIRECTORY, NULL, 0, desktop))) {
         MessageBoxW(hwnd, L"Could not find Desktop folder.", L"Legendary GUI", MB_OK | MB_ICONERROR);
         return;
@@ -465,8 +533,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         MakeLabel(hwnd, L"legendary.exe", 12, 10, 160);
         hExe = MakeEdit(hwnd, defaultExe, 12, 32, 430, IDC_EXE);
-        MakeLabel(hwnd, L"Install games into", 460, 10, 180);
-        hBase = MakeEdit(hwnd, selfDir[0] ? selfDir : L".", 460, 32, 270, IDC_BASE);
+        wcsncpy(selfDirGlobal, selfDir, MAX_PATH - 1);
+        LoadLegendaryBase();
+        MakeLabel(hwnd, L"Install games into (Legendary setting)", 460, 10, 270);
+        hBase = MakeEdit(hwnd, legendaryBase, 460, 32, 270, IDC_BASE);
+        EnableWindow(hBase, FALSE);
+        hOverrideBase = CreateWindowW(L"BUTTON", L"Override install folder", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 600, 72, 180, 24, hwnd, (HMENU)IDC_OVERRIDE_BASE, NULL, NULL);
         MakeButton(hwnd, L"Open folder", 742, 30, 110, IDC_FOLDER);
         MakeButton(hwnd, L"Theme: Auto", 742, 70, 110, IDC_THEME);
         MakeLabel(hwnd, L"Search", 12, 74, 60);
@@ -497,7 +569,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         MakeButton(hwnd, L"Uninstall", 652, 0, 110, IDC_UNINSTALL);
         MakeButton(hwnd, L"Shortcut", 772, 0, 100, IDC_SHORTCUT);
         hStatus = MakeLabel(hwnd, L"Ready. Refresh library to load games.", 12, 0, 800);
-        HWND children[] = {hExe,hBase,hSearch,hInstalledOnly,hList,hStatus,
+        HWND children[] = {hExe,hBase,hSearch,hInstalledOnly,hOverrideBase,hList,hStatus,
             GetDlgItem(hwnd,IDC_FOLDER),GetDlgItem(hwnd,IDC_REFRESH),GetDlgItem(hwnd,IDC_AUTH),
             GetDlgItem(hwnd,IDC_INSTALL),GetDlgItem(hwnd,IDC_LAUNCH),GetDlgItem(hwnd,IDC_UPDATE),GetDlgItem(hwnd,IDC_UNINSTALL),GetDlgItem(hwnd,IDC_SHORTCUT),GetDlgItem(hwnd,IDC_THEME),GetDlgItem(hwnd,IDC_FOLDER)};
         for (int i = 0; i < (int)(sizeof(children)/sizeof(children[0])); i++) {
@@ -541,15 +613,16 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         DRAWITEMSTRUCT *di = (DRAWITEMSTRUCT*)lp;
         if (di->CtlType == ODT_BUTTON) {
             wchar_t text[128]; GetWindowTextW(di->hwndItem, text, 128);
-            if (di->CtlID == IDC_INSTALLED_ONLY) {
+            if (di->CtlID == IDC_INSTALLED_ONLY || di->CtlID == IDC_OVERRIDE_BASE) {
+                BOOL checked = (di->CtlID == IDC_INSTALLED_ONLY) ? installedOnlyState : overrideBaseState;
                 FillRect(di->hDC, &di->rcItem, brushBg);
                 RECT box = {di->rcItem.left+2, di->rcItem.top+4, di->rcItem.left+22, di->rcItem.top+24};
-                HBRUSH bb = CreateSolidBrush(installedOnlyState ? colAccent : colSurface);
+                HBRUSH bb = CreateSolidBrush(checked ? colAccent : colSurface);
                 HPEN bp = CreatePen(PS_SOLID,1,colBorder);
                 SelectObject(di->hDC,bb); SelectObject(di->hDC,bp);
                 RoundRect(di->hDC,box.left,box.top,box.right,box.bottom,6,6);
                 DeleteObject(bb); DeleteObject(bp);
-                if (installedOnlyState) {
+                if (checked) {
                     HPEN tick = CreatePen(PS_SOLID,3,RGB(24,20,8)); SelectObject(di->hDC,tick);
                     MoveToEx(di->hDC,box.left+5,box.top+11,NULL); LineTo(di->hDC,box.left+9,box.top+16); LineTo(di->hDC,box.left+16,box.top+5);
                     DeleteObject(tick);
@@ -590,11 +663,17 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         int id = LOWORD(wp);
         if (id == IDC_SEARCH && HIWORD(wp) == EN_CHANGE) RenderList();
         else if (id == IDC_INSTALLED_ONLY) { installedOnlyState = !installedOnlyState; InvalidateRect(hInstalledOnly,NULL,TRUE); RenderList(); }
+        else if (id == IDC_OVERRIDE_BASE) {
+            overrideBaseState = !overrideBaseState;
+            EnableWindow(hBase, overrideBaseState);
+            SetWindowTextW(hBase, overrideBaseState ? selfDirGlobal : legendaryBase);
+            InvalidateRect(hOverrideBase,NULL,TRUE);
+        }
         else if (id == IDC_REFRESH) RefreshLibrary(hwnd);
         else if (id == IDC_AUTH) RunConsole(L"Legendary Auth", L"auth");
         else if (id == IDC_FOLDER) {
-            wchar_t base[MAX_PATH]; GetWindowTextW(hBase, base, MAX_PATH);
-            CreateDirectoryW(base, NULL);
+            wchar_t base[MAX_PATH]; EffectiveBase(base, MAX_PATH);
+            if (overrideBaseState) CreateDirectoryW(base, NULL);
             ShellExecuteW(NULL, L"open", base, NULL, NULL, SW_SHOWNORMAL);
         }
         else if (id == IDC_THEME) {
