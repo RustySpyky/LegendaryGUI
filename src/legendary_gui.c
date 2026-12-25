@@ -1,0 +1,662 @@
+#define UNICODE
+#define _UNICODE
+#include <windows.h>
+#include <commctrl.h>
+#include <shellapi.h>
+#include <shlobj.h>
+#include <shobjidl.h>
+#include <dwmapi.h>
+#include <uxtheme.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <wchar.h>
+
+#pragma comment(lib, "comctl32.lib")
+#pragma comment(lib, "shell32.lib")
+
+#define IDC_EXE 1001
+#define IDC_BASE 1002
+#define IDC_SEARCH 1003
+#define IDC_INSTALLED_ONLY 1004
+#define IDC_LIST 1005
+#define IDC_STATUS 1006
+#define IDC_REFRESH 1101
+#define IDC_AUTH 1102
+#define IDC_INSTALL 1103
+#define IDC_LAUNCH 1104
+#define IDC_UPDATE 1105
+#define IDC_UNINSTALL 1106
+#define IDC_FOLDER 1107
+#define IDC_BROWSE 1108
+#define IDC_SHORTCUT 1109
+#define IDC_THEME 1110
+
+typedef struct {
+    wchar_t title[320];
+    wchar_t app[160];
+    BOOL installed;
+} Game;
+
+static HWND hExe, hBase, hSearch, hInstalledOnly, hList, hStatus;
+static BOOL darkMode = FALSE;
+static BOOL installedOnlyState = FALSE;
+static int themeOverride = 0; /*0 auto 1 light 2 dark*/
+static COLORREF colBg, colSurface, colText, colMuted, colAccent, colBorder;
+static HBRUSH brushBg = NULL, brushSurface = NULL;
+static HFONT fontUI = NULL, fontTitle = NULL;
+
+static void DetectTheme(void) {
+    DWORD value = 1, size = sizeof(value);
+    HKEY key;
+    darkMode = FALSE;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", 0, KEY_READ, &key) == ERROR_SUCCESS) {
+        if (RegQueryValueExW(key, L"AppsUseLightTheme", NULL, NULL, (BYTE*)&value, &size) == ERROR_SUCCESS) darkMode = (value == 0);
+        RegCloseKey(key);
+    }
+    if (themeOverride == 1) darkMode = FALSE;
+    if (themeOverride == 2) darkMode = TRUE;
+    if (darkMode) {
+        colBg = RGB(24,26,34); colSurface = RGB(36,39,50); colText = RGB(242,244,248); colMuted = RGB(170,176,190); colAccent = RGB(245,183,49); colBorder = RGB(64,69,84);
+    } else {
+        colBg = RGB(246,247,250); colSurface = RGB(255,255,255); colText = RGB(28,31,40); colMuted = RGB(96,103,120); colAccent = RGB(196,124,0); colBorder = RGB(214,218,228);
+    }
+    if (brushBg) DeleteObject(brushBg);
+    if (brushSurface) DeleteObject(brushSurface);
+    brushBg = CreateSolidBrush(colBg);
+    brushSurface = CreateSolidBrush(colSurface);
+}
+
+static Game *games = NULL;
+static int gameCount = 0, gameCap = 0;
+
+static void SetStatus(const wchar_t *s) { SetWindowTextW(hStatus, s); }
+
+static void AddGame(const wchar_t *title, const wchar_t *app, BOOL installed) {
+    for (int i = 0; i < gameCount; i++) {
+        if (_wcsicmp(games[i].app, app) == 0) {
+            if (installed) games[i].installed = TRUE;
+            if (games[i].title[0] == 0 && title[0]) wcsncpy(games[i].title, title, 319);
+            return;
+        }
+    }
+    if (gameCount >= gameCap) {
+        gameCap = gameCap ? gameCap * 2 : 256;
+        games = (Game*)realloc(games, gameCap * sizeof(Game));
+    }
+    memset(&games[gameCount], 0, sizeof(Game));
+    wcsncpy(games[gameCount].title, title[0] ? title : app, 319);
+    wcsncpy(games[gameCount].app, app, 159);
+    games[gameCount].installed = installed;
+    gameCount++;
+}
+
+static int cmpGame(const void *a, const void *b) {
+    return _wcsicmp(((const Game*)a)->title, ((const Game*)b)->title);
+}
+
+static wchar_t *Utf8ToWide(const char *s, DWORD len) {
+    int n = MultiByteToWideChar(CP_UTF8, 0, s, (int)len, NULL, 0);
+    if (n <= 0) {
+        n = MultiByteToWideChar(CP_ACP, 0, s, (int)len, NULL, 0);
+        wchar_t *w = (wchar_t*)calloc(n + 1, sizeof(wchar_t));
+        MultiByteToWideChar(CP_ACP, 0, s, (int)len, w, n);
+        return w;
+    }
+    wchar_t *w = (wchar_t*)calloc(n + 1, sizeof(wchar_t));
+    MultiByteToWideChar(CP_UTF8, 0, s, (int)len, w, n);
+    return w;
+}
+
+static void QuoteArg(wchar_t *dst, size_t cap, const wchar_t *s) {
+    if (wcschr(s, L' ') || wcschr(s, L'"')) {
+        wcsncat(dst, L"\"", cap - wcslen(dst) - 1);
+        wcsncat(dst, s, cap - wcslen(dst) - 1);
+        wcsncat(dst, L"\"", cap - wcslen(dst) - 1);
+    } else {
+        wcsncat(dst, s, cap - wcslen(dst) - 1);
+    }
+}
+
+static wchar_t *CaptureLegendary(const wchar_t *args) {
+    wchar_t exe[MAX_PATH], cmd[4096] = L"";
+    GetWindowTextW(hExe, exe, MAX_PATH);
+    QuoteArg(cmd, 4096, exe);
+    wcsncat(cmd, L" ", 4095 - wcslen(cmd));
+    wcsncat(cmd, args, 4095 - wcslen(cmd));
+
+    SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
+    HANDLE readPipe, writePipe;
+    if (!CreatePipe(&readPipe, &writePipe, &sa, 0)) return NULL;
+    SetHandleInformation(readPipe, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOW si; PROCESS_INFORMATION pi;
+    ZeroMemory(&si, sizeof(si)); ZeroMemory(&pi, sizeof(pi));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    si.hStdOutput = writePipe;
+    si.hStdError = writePipe;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+
+    wchar_t workdir[MAX_PATH]; wcsncpy(workdir, exe, MAX_PATH - 1); workdir[MAX_PATH-1]=0;
+    wchar_t *slash = wcsrchr(workdir, L'\\'); if (slash) *slash = 0;
+
+    BOOL ok = CreateProcessW(NULL, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, workdir[0] ? workdir : NULL, &si, &pi);
+    CloseHandle(writePipe);
+    if (!ok) { CloseHandle(readPipe); return NULL; }
+
+    size_t cap = 1 << 16, len = 0;
+    char *buf = (char*)malloc(cap);
+    DWORD got;
+    while (ReadFile(readPipe, buf + len, (DWORD)(cap - len - 1), &got, NULL) && got > 0) {
+        len += got;
+        if (cap - len < 8192) { cap *= 2; buf = (char*)realloc(buf, cap); }
+    }
+    buf[len] = 0;
+    CloseHandle(readPipe);
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+    wchar_t *wide = Utf8ToWide(buf, (DWORD)len);
+    free(buf);
+    return wide;
+}
+
+static void ParseLegendaryList(wchar_t *text, BOOL installed) {
+    if (!text) return;
+    wchar_t *save = NULL;
+    wchar_t *line = wcstok_s(text, L"\r\n", &save);
+    while (line) {
+        wchar_t *star = wcsstr(line, L"* ");
+        if (star) {
+            wchar_t *titleStart = star + 2;
+            wchar_t *paren = wcsstr(titleStart, L" (");
+            if (paren) {
+                wchar_t title[320] = L"", app[160] = L"";
+                size_t tlen = (size_t)(paren - titleStart);
+                if (tlen > 319) tlen = 319;
+                wcsncpy(title, titleStart, tlen);
+                wchar_t *appStart = paren + 2;
+                while (*appStart == L' ' || *appStart == L'\t') appStart++;
+                if (_wcsnicmp(appStart, L"App name:", 9) == 0) {
+                    appStart += 9;
+                    while (*appStart == L' ' || *appStart == L'\t') appStart++;
+                }
+                wchar_t *end = appStart;
+                while (*end && *end != L'|' && *end != L')') end++;
+                size_t alen = (size_t)(end - appStart);
+                while (alen > 0 && (appStart[alen-1] == L' ' || appStart[alen-1] == L'\t')) alen--;
+                if (alen > 159) alen = 159;
+                wcsncpy(app, appStart, alen);
+                if (app[0]) AddGame(title, app, installed);
+            }
+        }
+        line = wcstok_s(NULL, L"\r\n", &save);
+    }
+}
+
+static BOOL ContainsNoCase(const wchar_t *hay, const wchar_t *needle) {
+    if (!needle[0]) return TRUE;
+    size_t hlen = wcslen(hay), nlen = wcslen(needle);
+    if (nlen > hlen) return FALSE;
+    for (size_t i = 0; i + nlen <= hlen; i++) {
+        if (_wcsnicmp(hay + i, needle, nlen) == 0) return TRUE;
+    }
+    return FALSE;
+}
+
+static void RenderList(void) {
+    wchar_t query[256]; GetWindowTextW(hSearch, query, 256);
+    BOOL installedOnly = installedOnlyState;
+    ListView_DeleteAllItems(hList);
+    int shown = 0, installedCount = 0;
+    for (int i = 0; i < gameCount; i++) {
+        if (games[i].installed) installedCount++;
+        if (installedOnly && !games[i].installed) continue;
+        if (!ContainsNoCase(games[i].title, query) && !ContainsNoCase(games[i].app, query)) continue;
+        LVITEMW item; ZeroMemory(&item, sizeof(item));
+        item.mask = LVIF_TEXT | LVIF_PARAM;
+        item.iItem = shown;
+        item.pszText = games[i].title;
+        item.lParam = i;
+        ListView_InsertItem(hList, &item);
+        ListView_SetItemText(hList, shown, 1, games[i].app);
+        ListView_SetItemText(hList, shown, 2, games[i].installed ? L"Yes" : L"");
+        shown++;
+    }
+    wchar_t status[256];
+    _snwprintf(status, 255, L"%d shown / %d games / %d installed", shown, gameCount, installedCount);
+    SetStatus(status);
+}
+
+static void RefreshLibrary(HWND hwnd) {
+    SetStatus(L"Loading games from Legendary...");
+    UpdateWindow(hStatus);
+    gameCount = 0;
+    wchar_t *installed = CaptureLegendary(L"list-installed");
+    ParseLegendaryList(installed, TRUE);
+    free(installed);
+    wchar_t *library = CaptureLegendary(L"list-games");
+    ParseLegendaryList(library, FALSE);
+    free(library);
+    if (gameCount > 1) qsort(games, gameCount, sizeof(Game), cmpGame);
+    RenderList();
+    if (gameCount == 0) {
+        MessageBoxW(hwnd, L"No games parsed. Check the legendary.exe path, then use Login / Auth and Refresh again.", L"Legendary GUI", MB_OK | MB_ICONWARNING);
+    }
+}
+
+static Game *SelectedGame(void) {
+    int sel = ListView_GetNextItem(hList, -1, LVNI_SELECTED);
+    if (sel < 0) return NULL;
+    LVITEMW item; ZeroMemory(&item, sizeof(item));
+    item.mask = LVIF_PARAM; item.iItem = sel;
+    ListView_GetItem(hList, &item);
+    if (item.lParam < 0 || item.lParam >= gameCount) return NULL;
+    return &games[item.lParam];
+}
+
+static void RunConsole(const wchar_t *title, const wchar_t *args) {
+    wchar_t exe[MAX_PATH], cmd[8192] = L"/c title ";
+    GetWindowTextW(hExe, exe, MAX_PATH);
+    wcsncat(cmd, title, 8191 - wcslen(cmd));
+    wcsncat(cmd, L" && ", 8191 - wcslen(cmd));
+    QuoteArg(cmd, 8192, exe);
+    wcsncat(cmd, L" ", 8191 - wcslen(cmd));
+    wcsncat(cmd, args, 8191 - wcslen(cmd));
+    wcsncat(cmd, L" && echo. && echo Done. Press any key to close. && pause >nul", 8191 - wcslen(cmd));
+    ShellExecuteW(NULL, L"open", L"cmd.exe", cmd, NULL, SW_SHOWNORMAL);
+}
+
+static void RunForSelected(HWND hwnd, int action) {
+    Game *g = SelectedGame();
+    if (!g) { MessageBoxW(hwnd, L"Select a game first.", L"Legendary GUI", MB_OK); return; }
+    wchar_t base[MAX_PATH], args[4096] = L"", title[512] = L"";
+    GetWindowTextW(hBase, base, MAX_PATH);
+    if (action == IDC_INSTALL || action == IDC_UPDATE) {
+        CreateDirectoryW(base, NULL);
+        wcsncpy(args, L"-y install ", 4095);
+        QuoteArg(args, 4096, g->app);
+        wcsncat(args, L" --base-path ", 4095 - wcslen(args));
+        QuoteArg(args, 4096, base);
+        wcsncat(args, L" --skip-sdl", 4095 - wcslen(args));
+        _snwprintf(title, 511, L"%s %s", action == IDC_INSTALL ? L"Install" : L"Update", g->title);
+    } else if (action == IDC_LAUNCH) {
+        wcsncpy(args, L"launch ", 4095);
+        QuoteArg(args, 4096, g->app);
+        _snwprintf(title, 511, L"Launch %s", g->title);
+    } else if (action == IDC_UNINSTALL) {
+        wchar_t msg[640];
+        _snwprintf(msg, 639, L"Uninstall %s (%s)?\n\nThis deletes the installed game files.", g->title, g->app);
+        if (MessageBoxW(hwnd, msg, L"Confirm uninstall", MB_YESNO | MB_ICONWARNING) != IDYES) return;
+        wcsncpy(args, L"-y uninstall ", 4095);
+        QuoteArg(args, 4096, g->app);
+        _snwprintf(title, 511, L"Uninstall %s", g->title);
+    }
+    RunConsole(title, args);
+}
+
+
+static void SanitizeFilename(wchar_t *s) {
+    for (wchar_t *p = s; *p; p++) {
+        if (wcschr(L"\\/:*?\"<>|", *p)) *p = L'-';
+    }
+    while (s[0] && (s[wcslen(s)-1] == L' ' || s[wcslen(s)-1] == L'.')) s[wcslen(s)-1] = 0;
+}
+
+static BOOL EndsWithNoCase(const wchar_t *s, const wchar_t *suffix) {
+    size_t a = wcslen(s), b = wcslen(suffix);
+    return a >= b && _wcsicmp(s + a - b, suffix) == 0;
+}
+
+static void FindIconExeRecursive(const wchar_t *dir, int depth, wchar_t *best, unsigned long long *bestSize) {
+    if (depth > 4) return;
+    wchar_t pattern[MAX_PATH];
+    _snwprintf(pattern, MAX_PATH - 1, L"%s\\*", dir);
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(pattern, &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+        wchar_t path[MAX_PATH];
+        _snwprintf(path, MAX_PATH - 1, L"%s\\%s", dir, fd.cFileName);
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            FindIconExeRecursive(path, depth + 1, best, bestSize);
+        } else if (EndsWithNoCase(fd.cFileName, L".exe")) {
+            if (ContainsNoCase(fd.cFileName, L"crash") || ContainsNoCase(fd.cFileName, L"unins") ||
+                ContainsNoCase(fd.cFileName, L"redist") || ContainsNoCase(fd.cFileName, L"setup") ||
+                ContainsNoCase(fd.cFileName, L"dxsetup") || ContainsNoCase(fd.cFileName, L"vcredist")) continue;
+            unsigned long long size = ((unsigned long long)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
+            if (size > *bestSize) {
+                *bestSize = size;
+                wcsncpy(best, path, MAX_PATH - 1);
+            }
+        }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+}
+
+
+static void CreateShortcutForSelected(HWND hwnd) {
+    Game *g = SelectedGame();
+    if (!g) { MessageBoxW(hwnd, L"Select a game first.", L"Legendary GUI", MB_OK); return; }
+    wchar_t exe[MAX_PATH], base[MAX_PATH], desktop[MAX_PATH];
+    GetWindowTextW(hExe, exe, MAX_PATH);
+    GetWindowTextW(hBase, base, MAX_PATH);
+    if (FAILED(SHGetFolderPathW(NULL, CSIDL_DESKTOPDIRECTORY, NULL, 0, desktop))) {
+        MessageBoxW(hwnd, L"Could not find Desktop folder.", L"Legendary GUI", MB_OK | MB_ICONERROR);
+        return;
+    }
+    wchar_t name[320]; wcsncpy(name, g->title, 319); name[319] = 0; SanitizeFilename(name);
+    wchar_t linkPath[MAX_PATH];
+    _snwprintf(linkPath, MAX_PATH - 1, L"%s\\%s.lnk", desktop, name[0] ? name : g->app);
+
+    wchar_t iconPath[MAX_PATH]; wcsncpy(iconPath, exe, MAX_PATH - 1); iconPath[MAX_PATH-1] = 0;
+    if (g->installed) {
+        wchar_t best[MAX_PATH] = L""; unsigned long long bestSize = 0;
+        wchar_t pattern[MAX_PATH]; _snwprintf(pattern, MAX_PATH - 1, L"%s\\*", base);
+        WIN32_FIND_DATAW fd; HANDLE h = FindFirstFileW(pattern, &fd);
+        if (h != INVALID_HANDLE_VALUE) {
+            do {
+                if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+                if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+                wchar_t firstWord[64] = L""; wcsncpy(firstWord, g->title, 63);
+                wchar_t *space = wcschr(firstWord, L' '); if (space) *space = 0;
+                SanitizeFilename(firstWord);
+                if (firstWord[0] && ContainsNoCase(fd.cFileName, firstWord)) {
+                    wchar_t dir[MAX_PATH]; _snwprintf(dir, MAX_PATH - 1, L"%s\\%s", base, fd.cFileName);
+                    FindIconExeRecursive(dir, 0, best, &bestSize);
+                }
+            } while (FindNextFileW(h, &fd));
+            FindClose(h);
+        }
+        if (best[0]) wcsncpy(iconPath, best, MAX_PATH - 1);
+    }
+
+    wchar_t workDir[MAX_PATH]; wcsncpy(workDir, exe, MAX_PATH - 1); workDir[MAX_PATH-1] = 0;
+    wchar_t *slash = wcsrchr(workDir, L'\\'); if (slash) *slash = 0;
+    wchar_t args[512]; _snwprintf(args, 511, L"launch %s", g->app);
+
+    CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    IShellLinkW *link = NULL;
+    static const GUID myCLSID_ShellLink = {0x00021401,0x0000,0x0000,{0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46}};
+    static const GUID myIID_IShellLinkW = {0x000214F9,0x0000,0x0000,{0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46}};
+    static const GUID myIID_IPersistFile = {0x0000010B,0x0000,0x0000,{0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46}};
+    HRESULT hr = CoCreateInstance(&myCLSID_ShellLink, NULL, CLSCTX_INPROC_SERVER, &myIID_IShellLinkW, (void**)&link);
+    if (SUCCEEDED(hr)) {
+        link->lpVtbl->SetPath(link, exe);
+        link->lpVtbl->SetArguments(link, args);
+        link->lpVtbl->SetWorkingDirectory(link, workDir);
+        link->lpVtbl->SetIconLocation(link, iconPath, 0);
+        link->lpVtbl->SetDescription(link, g->title);
+        IPersistFile *file = NULL;
+        hr = link->lpVtbl->QueryInterface(link, &myIID_IPersistFile, (void**)&file);
+        if (SUCCEEDED(hr)) {
+            hr = file->lpVtbl->Save(file, linkPath, TRUE);
+            file->lpVtbl->Release(file);
+        }
+        link->lpVtbl->Release(link);
+    }
+    CoUninitialize();
+    if (SUCCEEDED(hr)) {
+        wchar_t msg[640];
+        _snwprintf(msg, 639, L"Shortcut created on Desktop:\n%s\n\nTarget: %s %s\nIcon: %s", linkPath, exe, args, iconPath);
+        MessageBoxW(hwnd, msg, L"Legendary GUI", MB_OK);
+    } else {
+        MessageBoxW(hwnd, L"Could not create shortcut.", L"Legendary GUI", MB_OK | MB_ICONERROR);
+    }
+}
+
+static HWND MakeLabel(HWND parent, const wchar_t *text, int x, int y, int w) {
+    return CreateWindowW(L"STATIC", text, WS_CHILD | WS_VISIBLE, x, y, w, 20, parent, NULL, NULL, NULL);
+}
+static HWND MakeEdit(HWND parent, const wchar_t *text, int x, int y, int w, int id) {
+    return CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", text, WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, x, y, w, 26, parent, (HMENU)(INT_PTR)id, NULL, NULL);
+}
+static HWND MakeButton(HWND parent, const wchar_t *text, int x, int y, int w, int id) {
+    return CreateWindowW(L"BUTTON", text, WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, x, y, w, 34, parent, (HMENU)(INT_PTR)id, NULL, NULL);
+}
+
+static void Layout(HWND hwnd) {
+    RECT r; GetClientRect(hwnd, &r);
+    int w = r.right, h = r.bottom;
+    MoveWindow(hList, 12, 122, w - 24, h - 122 - 92, TRUE);
+    MoveWindow(hStatus, 12, h - 30, w - 24, 22, TRUE);
+}
+
+static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_CREATE: {
+        DetectTheme();
+        fontUI = CreateFontW(-15, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+        fontTitle = CreateFontW(-15, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+        HFONT font = fontUI;
+        wchar_t selfPath[MAX_PATH] = L"", selfDir[MAX_PATH] = L"", defaultExe[MAX_PATH] = L"legendary.exe";
+        GetModuleFileNameW(NULL, selfPath, MAX_PATH);
+        wcsncpy(selfDir, selfPath, MAX_PATH - 1);
+        wchar_t *selfSlash = wcsrchr(selfDir, L'\\');
+        if (selfSlash) *selfSlash = 0;
+        if (selfDir[0]) {
+            const wchar_t *names[] = { L"legendary.exe", L"legendary_windows_x64.exe", L"legendary_windows.exe", L"legendary-win64.exe" };
+            _snwprintf(defaultExe, MAX_PATH - 1, L"%s\\legendary.exe", selfDir);
+            for (int i = 0; i < 4; i++) {
+                wchar_t candidate[MAX_PATH];
+                _snwprintf(candidate, MAX_PATH - 1, L"%s\\%s", selfDir, names[i]);
+                if (GetFileAttributesW(candidate) != INVALID_FILE_ATTRIBUTES) {
+                    wcsncpy(defaultExe, candidate, MAX_PATH - 1);
+                    break;
+                }
+            }
+            if (GetFileAttributesW(defaultExe) == INVALID_FILE_ATTRIBUTES) {
+                wchar_t pattern[MAX_PATH];
+                _snwprintf(pattern, MAX_PATH - 1, L"%s\\legendary*.exe", selfDir);
+                WIN32_FIND_DATAW fd;
+                HANDLE find = FindFirstFileW(pattern, &fd);
+                if (find != INVALID_HANDLE_VALUE) {
+                    do {
+                        if (_wcsicmp(fd.cFileName, L"LegendaryGUI.exe") != 0) {
+                            _snwprintf(defaultExe, MAX_PATH - 1, L"%s\\%s", selfDir, fd.cFileName);
+                            break;
+                        }
+                    } while (FindNextFileW(find, &fd));
+                    FindClose(find);
+                }
+            }
+        }
+        MakeLabel(hwnd, L"legendary.exe", 12, 10, 160);
+        hExe = MakeEdit(hwnd, defaultExe, 12, 32, 430, IDC_EXE);
+        MakeLabel(hwnd, L"Install games into", 460, 10, 180);
+        hBase = MakeEdit(hwnd, selfDir[0] ? selfDir : L".", 460, 32, 270, IDC_BASE);
+        MakeButton(hwnd, L"Open folder", 742, 30, 110, IDC_FOLDER);
+        MakeButton(hwnd, L"Theme: Auto", 742, 70, 110, IDC_THEME);
+        MakeLabel(hwnd, L"Search", 12, 74, 60);
+        hSearch = MakeEdit(hwnd, L"", 76, 70, 366, IDC_SEARCH);
+        hInstalledOnly = CreateWindowW(L"BUTTON", L"Installed only", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 460, 72, 140, 24, hwnd, (HMENU)IDC_INSTALLED_ONLY, NULL, NULL);
+
+        hList = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_NOCOLUMNHEADER,
+                                12, 122, 900, 400, hwnd, (HMENU)IDC_LIST, NULL, NULL);
+        ListView_SetExtendedListViewStyle(hList, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+        ListView_SetBkColor(hList, colSurface);
+        ListView_SetTextBkColor(hList, colSurface);
+        ListView_SetTextColor(hList, colText);
+        BOOL useDark = darkMode;
+        DwmSetWindowAttribute(hwnd, 20, &useDark, sizeof(useDark));
+        SetWindowTheme(hList, darkMode ? L"DarkMode_Explorer" : L"Explorer", NULL);
+        HWND header = ListView_GetHeader(hList);
+        if (header) SetWindowTheme(header, darkMode ? L"DarkMode_ItemsView" : L"ItemsView", NULL);
+        LVCOLUMNW col; ZeroMemory(&col, sizeof(col)); col.mask = LVCF_TEXT | LVCF_WIDTH;
+        col.pszText = L"Game"; col.cx = 460; ListView_InsertColumn(hList, 0, &col);
+        col.pszText = L"App name"; col.cx = 260; ListView_InsertColumn(hList, 1, &col);
+        col.pszText = L"Installed"; col.cx = 100; ListView_InsertColumn(hList, 2, &col);
+
+        MakeButton(hwnd, L"Refresh library", 12, 0, 140, IDC_REFRESH);
+        MakeButton(hwnd, L"Login / Auth", 162, 0, 120, IDC_AUTH);
+        MakeButton(hwnd, L"Install", 292, 0, 100, IDC_INSTALL);
+        MakeButton(hwnd, L"Launch", 402, 0, 100, IDC_LAUNCH);
+        MakeButton(hwnd, L"Update/Repair", 512, 0, 130, IDC_UPDATE);
+        MakeButton(hwnd, L"Uninstall", 652, 0, 110, IDC_UNINSTALL);
+        MakeButton(hwnd, L"Shortcut", 772, 0, 100, IDC_SHORTCUT);
+        hStatus = MakeLabel(hwnd, L"Ready. Refresh library to load games.", 12, 0, 800);
+        HWND children[] = {hExe,hBase,hSearch,hInstalledOnly,hList,hStatus,
+            GetDlgItem(hwnd,IDC_FOLDER),GetDlgItem(hwnd,IDC_REFRESH),GetDlgItem(hwnd,IDC_AUTH),
+            GetDlgItem(hwnd,IDC_INSTALL),GetDlgItem(hwnd,IDC_LAUNCH),GetDlgItem(hwnd,IDC_UPDATE),GetDlgItem(hwnd,IDC_UNINSTALL),GetDlgItem(hwnd,IDC_SHORTCUT),GetDlgItem(hwnd,IDC_THEME),GetDlgItem(hwnd,IDC_FOLDER)};
+        for (int i = 0; i < (int)(sizeof(children)/sizeof(children[0])); i++) {
+            if (children[i]) SendMessageW(children[i], WM_SETFONT, (WPARAM)font, TRUE);
+        }
+        Layout(hwnd);
+        return 0;
+    }
+    case WM_SIZE: {
+        Layout(hwnd);
+        RECT r; GetClientRect(hwnd, &r);
+        int y = r.bottom - 82;
+        int ids[] = {IDC_REFRESH, IDC_AUTH, IDC_INSTALL, IDC_LAUNCH, IDC_UPDATE, IDC_UNINSTALL, IDC_SHORTCUT};
+        int xs[] = {12, 162, 292, 402, 512, 652, 772};
+        for (int i = 0; i < 7; i++) {
+            HWND b = GetDlgItem(hwnd, ids[i]);
+            RECT br; GetWindowRect(b, &br);
+            MoveWindow(b, xs[i], y, br.right - br.left, 34, TRUE);
+        }
+        return 0;
+    }
+
+    case WM_ERASEBKGND: {
+        RECT r; GetClientRect(hwnd, &r);
+        FillRect((HDC)wp, &r, brushBg);
+        return 1;
+    }
+    case WM_CTLCOLORSTATIC: {
+        HDC dc = (HDC)wp;
+        SetTextColor(dc, colMuted);
+        SetBkColor(dc, colBg);
+        return (LRESULT)brushBg;
+    }
+    case WM_CTLCOLOREDIT: {
+        HDC dc = (HDC)wp;
+        SetTextColor(dc, colText);
+        SetBkColor(dc, colSurface);
+        return (LRESULT)brushSurface;
+    }
+    case WM_DRAWITEM: {
+        DRAWITEMSTRUCT *di = (DRAWITEMSTRUCT*)lp;
+        if (di->CtlType == ODT_BUTTON) {
+            wchar_t text[128]; GetWindowTextW(di->hwndItem, text, 128);
+            if (di->CtlID == IDC_INSTALLED_ONLY) {
+                FillRect(di->hDC, &di->rcItem, brushBg);
+                RECT box = {di->rcItem.left+2, di->rcItem.top+4, di->rcItem.left+22, di->rcItem.top+24};
+                HBRUSH bb = CreateSolidBrush(installedOnlyState ? colAccent : colSurface);
+                HPEN bp = CreatePen(PS_SOLID,1,colBorder);
+                SelectObject(di->hDC,bb); SelectObject(di->hDC,bp);
+                RoundRect(di->hDC,box.left,box.top,box.right,box.bottom,6,6);
+                DeleteObject(bb); DeleteObject(bp);
+                if (installedOnlyState) {
+                    HPEN tick = CreatePen(PS_SOLID,3,RGB(24,20,8)); SelectObject(di->hDC,tick);
+                    MoveToEx(di->hDC,box.left+5,box.top+11,NULL); LineTo(di->hDC,box.left+9,box.top+16); LineTo(di->hDC,box.left+16,box.top+5);
+                    DeleteObject(tick);
+                }
+                SetBkMode(di->hDC,TRANSPARENT); SetTextColor(di->hDC,colText); SelectObject(di->hDC,fontUI);
+                RECT tr = di->rcItem; tr.left += 30;
+                DrawTextW(di->hDC,text,-1,&tr,DT_LEFT|DT_VCENTER|DT_SINGLELINE);
+                return TRUE;
+            }
+            BOOL primary = (di->CtlID == IDC_INSTALL || di->CtlID == IDC_LAUNCH || di->CtlID == IDC_REFRESH);
+            COLORREF bg = primary ? colAccent : colSurface;
+            COLORREF fg = primary ? RGB(24,20,8) : colText;
+            if (di->itemState & ODS_SELECTED) bg = primary ? RGB(255,205,82) : colBorder;
+            FillRect(di->hDC, &di->rcItem, brushBg);
+            HBRUSH brush = CreateSolidBrush(bg);
+            HPEN pen = CreatePen(PS_SOLID, 1, bg);
+            HGDIOBJ oldBrush = SelectObject(di->hDC, brush);
+            HGDIOBJ oldPen = SelectObject(di->hDC, pen);
+            Rectangle(di->hDC, di->rcItem.left, di->rcItem.top, di->rcItem.right, di->rcItem.bottom);
+            SelectObject(di->hDC, oldBrush); SelectObject(di->hDC, oldPen);
+            DeleteObject(brush); DeleteObject(pen);
+            SetBkMode(di->hDC, TRANSPARENT);
+            SetTextColor(di->hDC, fg);
+            SelectObject(di->hDC, fontTitle);
+            DrawTextW(di->hDC, text, -1, &di->rcItem, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            return TRUE;
+        }
+        return FALSE;
+    }
+    case WM_SETTINGCHANGE:
+        DetectTheme();
+        ListView_SetBkColor(hList, colSurface);
+        ListView_SetTextBkColor(hList, colSurface);
+        ListView_SetTextColor(hList, colText);
+        InvalidateRect(hwnd, NULL, TRUE);
+        return 0;
+    case WM_COMMAND: {
+        int id = LOWORD(wp);
+        if (id == IDC_SEARCH && HIWORD(wp) == EN_CHANGE) RenderList();
+        else if (id == IDC_INSTALLED_ONLY) { installedOnlyState = !installedOnlyState; InvalidateRect(hInstalledOnly,NULL,TRUE); RenderList(); }
+        else if (id == IDC_REFRESH) RefreshLibrary(hwnd);
+        else if (id == IDC_AUTH) RunConsole(L"Legendary Auth", L"auth");
+        else if (id == IDC_FOLDER) {
+            wchar_t base[MAX_PATH]; GetWindowTextW(hBase, base, MAX_PATH);
+            CreateDirectoryW(base, NULL);
+            ShellExecuteW(NULL, L"open", base, NULL, NULL, SW_SHOWNORMAL);
+        }
+        else if (id == IDC_THEME) {
+            themeOverride = (themeOverride + 1) % 3;
+            SetWindowTextW(GetDlgItem(hwnd,IDC_THEME), themeOverride==0?L"Theme: Auto":themeOverride==1?L"Theme: Light":L"Theme: Dark");
+            DetectTheme();
+            BOOL useDark = darkMode; DwmSetWindowAttribute(hwnd,20,&useDark,sizeof(useDark));
+            SetWindowTheme(hList, darkMode ? L"DarkMode_Explorer" : L"Explorer", NULL);
+            ListView_SetBkColor(hList,colSurface); ListView_SetTextBkColor(hList,colSurface); ListView_SetTextColor(hList,colText);
+            InvalidateRect(hwnd,NULL,TRUE);
+        }
+        else if (id == IDC_SHORTCUT) CreateShortcutForSelected(hwnd);
+        else if (id == IDC_INSTALL || id == IDC_LAUNCH || id == IDC_UPDATE || id == IDC_UNINSTALL) RunForSelected(hwnd, id);
+        return 0;
+    }
+    case WM_NOTIFY: {
+        NMHDR *nm = (NMHDR*)lp;
+        if (nm->idFrom == IDC_LIST && nm->code == NM_CUSTOMDRAW) {
+            NMLVCUSTOMDRAW *cd = (NMLVCUSTOMDRAW*)lp;
+            if (cd->nmcd.dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
+            if (cd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) {
+                BOOL selected = (ListView_GetItemState(hList, (int)cd->nmcd.dwItemSpec, LVIS_SELECTED) & LVIS_SELECTED) != 0;
+                cd->clrTextBk = selected ? (darkMode ? RGB(58,52,34) : RGB(255,238,196)) : colSurface;
+                cd->clrText = colText;
+                return CDRF_NEWFONT;
+            }
+            return CDRF_DODEFAULT;
+        }
+        if (nm->idFrom == IDC_LIST && nm->code == NM_DBLCLK) {
+            Game *g = SelectedGame();
+            if (g) RunForSelected(hwnd, g->installed ? IDC_LAUNCH : IDC_INSTALL);
+        }
+        return 0;
+    }
+    case WM_DESTROY:
+        free(games);
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmd, int show) {
+    (void)prev; (void)cmd;
+    INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_LISTVIEW_CLASSES };
+    InitCommonControlsEx(&icc);
+    WNDCLASSW wc; ZeroMemory(&wc, sizeof(wc));
+    wc.lpfnWndProc = WndProc;
+    wc.hInstance = inst;
+    wc.lpszClassName = L"LegendaryGUI";
+    wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+    wc.hbrBackground = NULL;
+    wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));
+    RegisterClassW(&wc);
+    HWND hwnd = CreateWindowW(L"LegendaryGUI", L"Legendary GUI", WS_OVERLAPPEDWINDOW,
+                              CW_USEDEFAULT, CW_USEDEFAULT, 980, 700, NULL, NULL, inst, NULL);
+    ShowWindow(hwnd, show);
+    UpdateWindow(hwnd);
+    MSG msg;
+    while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    return (int)msg.wParam;
+}
