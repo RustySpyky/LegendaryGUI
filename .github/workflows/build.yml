@@ -23,8 +23,10 @@ jobs:
       - name: Cache MinGW-w64
         uses: actions/cache@v4
         with:
-          path: C:\ProgramData\chocolatey\lib\mingw
-          key: mingw-choco-${{ runner.os }}-v1
+          path: |
+            C:\ProgramData\mingw64
+            C:\ProgramData\chocolatey\lib\mingw
+          key: mingw-choco-${{ runner.os }}-v2
 
       - name: Set up MinGW-w64
         shell: pwsh
@@ -32,12 +34,16 @@ jobs:
           $candidates = @(
             "C:\msys64\mingw64\bin",
             "C:\msys64\ucrt64\bin",
+            "C:\ProgramData\mingw64\mingw64\bin",
             "C:\ProgramData\chocolatey\lib\mingw\tools\install\mingw64\bin"
           )
           $bin = $candidates | Where-Object { Test-Path (Join-Path $_ "gcc.exe") } | Select-Object -First 1
           if (-not $bin) {
             choco install mingw -y --no-progress
-            $gcc = Get-ChildItem "C:\ProgramData\chocolatey\lib\mingw" -Recurse -Filter gcc.exe | Select-Object -First 1
+            $gcc = @("C:\ProgramData\mingw64", "C:\ProgramData\chocolatey\lib\mingw") |
+              Where-Object { Test-Path $_ } |
+              ForEach-Object { Get-ChildItem $_ -Recurse -Filter gcc.exe } |
+              Select-Object -First 1
             if (-not $gcc) { throw "gcc.exe not found after choco install mingw" }
             $bin = $gcc.DirectoryName
           }
