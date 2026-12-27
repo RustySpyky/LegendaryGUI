@@ -20,14 +20,34 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install MinGW-w64
+      - name: Cache MinGW-w64
+        uses: actions/cache@v4
+        with:
+          path: C:\ProgramData\chocolatey\lib\mingw
+          key: mingw-choco-${{ runner.os }}-v1
+
+      - name: Set up MinGW-w64
         shell: pwsh
-        run: choco install mingw -y --no-progress
+        run: |
+          $candidates = @(
+            "C:\msys64\mingw64\bin",
+            "C:\msys64\ucrt64\bin",
+            "C:\ProgramData\chocolatey\lib\mingw\tools\install\mingw64\bin"
+          )
+          $bin = $candidates | Where-Object { Test-Path (Join-Path $_ "gcc.exe") } | Select-Object -First 1
+          if (-not $bin) {
+            choco install mingw -y --no-progress
+            $gcc = Get-ChildItem "C:\ProgramData\chocolatey\lib\mingw" -Recurse -Filter gcc.exe | Select-Object -First 1
+            if (-not $gcc) { throw "gcc.exe not found after choco install mingw" }
+            $bin = $gcc.DirectoryName
+          }
+          "MINGW_BIN=$bin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          & (Join-Path $bin "gcc.exe") --version
 
       - name: Build
         shell: pwsh
         run: |
-          $env:Path = "C:\ProgramData\chocolatey\lib\mingw\tools\install\mingw64\bin;$env:Path"
+          $env:Path = "$env:MINGW_BIN;$env:Path"
           cd src
           windres legendary.rc -O coff -o legendary_res.o
           cd ..
