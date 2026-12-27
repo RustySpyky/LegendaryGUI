@@ -42,12 +42,14 @@
 #define IDC_THEME_LIGHT 1222
 #define IDC_THEME_DARK 1223
 #define IDC_SELF_UPDATE 1224
-#define LGUI_VERSION L"1.3.2"
+#define LGUI_VERSION L"1.4.0"
 #define IDC_VERIFY 1201
 #define IDC_INFO 1202
 #define IDC_MOVE 1203
 #define IDC_IMPORT 1204
 #define IDC_SYNC_SAVES 1205
+#define IDC_SYNC_SAVES_UPLOAD 1207
+#define IDC_SYNC_SAVES_DOWNLOAD 1208
 #define IDC_FORCE_REFRESH 1206
 #define IDC_EOS_INSTALL_UPDATE 1211
 #define IDC_EOS_INFO 1212
@@ -63,7 +65,8 @@ typedef struct {
     BOOL achievements;
 } Game;
 
-static HWND hExe, hBase, hSearch, hInstalledOnly, hAchievementsOnly, hOverrideBase, hList, hStatus, hPrimary;
+static HWND hExe, hBase, hSearch, hInstalledOnly, hAchievementsOnly, hOverrideBase, hList, hStatus, hPrimary, hRefresh, hHeader;
+static int onboardState = 0; /*0 refresh 1 get legendary 2 log in*/
 static void CreateShortcutForSelected(HWND hwnd);
 #ifdef WITH_DOWNLOADER
 static void DownloadLegendary(HWND hwnd);
@@ -261,8 +264,7 @@ static BOOL ContainsNoCase(const wchar_t *hay, const wchar_t *needle) {
 }
 
 
-static BOOL ExtractReleaseDate(const char *buf, const char *key, Game *game) {
-    const char *pos = strstr(buf, key);
+static BOOL ExtractDateAt(const char *pos, const char *key, Game *game) {
     if (!pos) return FALSE;
     const char *colon = strchr(pos + strlen(key), ':');
     if (!colon) return FALSE;
@@ -277,17 +279,41 @@ static BOOL ExtractReleaseDate(const char *buf, const char *key, Game *game) {
           p[8] >= '0' && p[8] <= '9' && p[9] >= '0' && p[9] <= '9')) return FALSE;
     int year = atoi(p), month = atoi(p + 5), day = atoi(p + 8);
     if (year < 1970 || year > 2100 || month < 1 || month > 12 || day < 1 || day > 31) return FALSE;
+    int sort = year * 10000 + month * 100 + day;
+    if (game->releaseSort && game->releaseSort <= sort) return TRUE; /* keep earliest */
     _snwprintf(game->releaseDate, 31, L"%04d-%02d-%02d", year, month, day);
-    game->releaseSort = year * 10000 + month * 100 + day;
+    game->releaseSort = sort;
     return TRUE;
+}
+
+/* Legendary's metadata cache is the Epic catalog item (bulk/items), which
+   has NO pcReleaseDate/releaseDate/effectiveDate -- those live on the store
+   offer, which Legendary never caches (verified: Achievements column works
+   from the same files, date column was all dashes). What the catalog item
+   does have: releaseInfo[].dateAdded (when the release was added on Epic)
+   and creationDate (catalog item creation). Column is labelled
+   "Epic listed" accordingly -- not the game's original release date. */
+static void ExtractEpicListedDate(const char *buf, Game *game) {
+    const char *pos = buf;
+    BOOL found = FALSE;
+    while ((pos = strstr(pos, "\"dateAdded\"")) != NULL) {
+        if (ExtractDateAt(pos, "\"dateAdded\"", game)) found = TRUE;
+        pos += 11;
+    }
+    if (!found) ExtractDateAt(strstr(buf, "\"creationDate\""), "\"creationDate\"", game);
 }
 
 static void ScanMetadata(void) {
     wchar_t configDir[MAX_PATH] = L"";
     if (!GetEnvironmentVariableW(L"LEGENDARY_CONFIG_PATH", configDir, MAX_PATH)) {
-        wchar_t home[MAX_PATH] = L"";
-        GetEnvironmentVariableW(L"USERPROFILE", home, MAX_PATH);
-        _snwprintf(configDir, MAX_PATH - 1, L"%s\\.config\\legendary", home);
+        wchar_t xdg[MAX_PATH] = L"";
+        if (GetEnvironmentVariableW(L"XDG_CONFIG_HOME", xdg, MAX_PATH) && xdg[0]) {
+            _snwprintf(configDir, MAX_PATH - 1, L"%s\\legendary", xdg);
+        } else {
+            wchar_t home[MAX_PATH] = L"";
+            GetEnvironmentVariableW(L"USERPROFILE", home, MAX_PATH);
+            _snwprintf(configDir, MAX_PATH - 1, L"%s\\.config\\legendary", home);
+        }
     }
     wchar_t pattern[MAX_PATH];
     _snwprintf(pattern, MAX_PATH - 1, L"%s\\metadata\\*.json", configDir);
@@ -314,8 +340,7 @@ static void ScanMetadata(void) {
             char *colon = strchr(pos, ':');
             if (colon && atoi(colon + 1) > 0) games[idx].achievements = TRUE;
         }
-        if (!ExtractReleaseDate(buf, "\"pcReleaseDate\"", &games[idx]))
-            ExtractReleaseDate(buf, "\"releaseDate\"", &games[idx]);
+        ExtractEpicListedDate(buf, &games[idx]);
         free(buf);
     } while (FindNextFileW(h, &fd));
     FindClose(h);
@@ -359,7 +384,33 @@ static void RenderList(void) {
     UpdatePrimaryButton();
 }
 
+static BOOL LegendaryExeExists(void) {
+    wchar_t exe[MAX_PATH];
+    if (!hExe) return FALSE;
+    GetWindowTextW(hExe, exe, MAX_PATH);
+    if (!exe[0]) return FALSE;
+    DWORD attr = GetFileAttributesW(exe);
+    return attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+/* Main button is the next step: Get Legendary -> Log in -> Refresh library.
+   Detection is local only (exe existence + last refresh result); no
+   startup network or login probing. */
+static void UpdateOnboarding(void) {
+    if (!hRefresh) return;
+    if (!LegendaryExeExists()) onboardState = 1;
+    else if (onboardState == 1) onboardState = 0;
+    SetWindowTextW(hRefresh, onboardState == 1 ? L"Get Legendary" :
+                             onboardState == 2 ? L"Log in" : L"Refresh library");
+    InvalidateRect(hRefresh, NULL, TRUE);
+    if (onboardState == 1)
+        SetStatus(L"Legendary not found. Click Get Legendary to set it up.");
+    else if (onboardState == 2)
+        SetStatus(L"Legendary is not logged in. Click Log in, finish auth in the console, and the library will refresh.");
+}
+
 static void RefreshLibrary(HWND hwnd) {
+    if (!LegendaryExeExists()) { onboardState = 1; UpdateOnboarding(); return; }
     SetStatus(L"Loading games from Legendary...");
     UpdateWindow(hStatus);
     gameCount = 0;
@@ -367,13 +418,27 @@ static void RefreshLibrary(HWND hwnd) {
     ParseLegendaryList(installed, TRUE);
     free(installed);
     wchar_t *library = CaptureLegendary(L"list-games");
+    /* legendary list-games prints "[cli] ERROR: Login failed, cannot
+       continue!" and exits 1 when not logged in (cli.py list_games). */
+    BOOL authFailed = library && (ContainsNoCase(library, L"Login failed") ||
+                                  ContainsNoCase(library, L"No saved credentials") ||
+                                  ContainsNoCase(library, L"not logged in"));
     ParseLegendaryList(library, FALSE);
     free(library);
     ScanMetadata();
     SortGames();
     RenderList();
-    if (gameCount == 0) {
-        MessageBoxW(hwnd, L"No games parsed. Check the legendary.exe path, then use Login / Auth and Refresh again.", L"Legendary GUI", MB_OK | MB_ICONWARNING);
+    if (authFailed && gameCount == 0) {
+        onboardState = 2;
+        UpdateOnboarding();
+    } else if (gameCount > 0) {
+        onboardState = 0;
+        UpdateOnboarding();
+        RenderList(); /* restore counts status overwritten by onboarding */
+    } else {
+        onboardState = 0;
+        UpdateOnboarding();
+        MessageBoxW(hwnd, L"No games parsed. Check the legendary.exe path, then use Tools > Login / Auth and Refresh again.", L"Legendary GUI", MB_OK | MB_ICONWARNING);
     }
 }
 
@@ -573,10 +638,23 @@ static void RunForSelected(HWND hwnd, int action) {
         wcsncpy(args, L"info ", 4095);
         QuoteArg(args, 4096, g->app);
         _snwprintf(title, 511, L"Info %s", g->title);
-    } else if (action == IDC_SYNC_SAVES) {
-        wcsncpy(args, L"sync-saves ", 4095);
+    } else if (action == IDC_SYNC_SAVES || action == IDC_SYNC_SAVES_UPLOAD || action == IDC_SYNC_SAVES_DOWNLOAD) {
+        /* Saves are precious: confirm direction + consequence, default No. */
+        const wchar_t *dir = action == IDC_SYNC_SAVES_UPLOAD ? L"Upload only" :
+                             action == IDC_SYNC_SAVES_DOWNLOAD ? L"Download only" : L"Sync saves (bidirectional)";
+        const wchar_t *consequence = action == IDC_SYNC_SAVES_UPLOAD ?
+            L"Your local save will be uploaded and will overwrite the cloud save if it is newer." :
+            action == IDC_SYNC_SAVES_DOWNLOAD ?
+            L"The cloud save will be downloaded and will overwrite your local save if it is newer." :
+            L"The newer save wins: this may overwrite your local save with the cloud save, or the cloud save with your local save.";
+        wchar_t msg[1024];
+        _snwprintf(msg, 1023, L"%s for %s (%s)?\n\n%s\n\nAre you sure?", dir, g->title, g->app, consequence);
+        if (MessageBoxW(hwnd, msg, L"Confirm save sync", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) return;
+        /* legendary usage: sync-saves [--skip-upload] [--skip-download] [<App Name>] */
+        wcsncpy(args, action == IDC_SYNC_SAVES_UPLOAD ? L"sync-saves --skip-download " :
+                      action == IDC_SYNC_SAVES_DOWNLOAD ? L"sync-saves --skip-upload " : L"sync-saves ", 4095);
         QuoteArg(args, 4096, g->app);
-        _snwprintf(title, 511, L"Sync saves %s", g->title);
+        _snwprintf(title, 511, L"%s %s", dir, g->title);
     } else if (action == IDC_MOVE) {
         wchar_t dest[MAX_PATH] = L"";
         if (!PickFolder(hwnd, L"Choose the new base folder to move this game into", dest, MAX_PATH)) return;
@@ -628,12 +706,21 @@ static void ApplyTheme(HWND hwnd, int override) {
     BOOL useDark = darkMode;
     DwmSetWindowAttribute(hwnd, 20, &useDark, sizeof(useDark));
     SetWindowTheme(hList, darkMode ? L"DarkMode_Explorer" : L"Explorer", NULL);
-    HWND header = ListView_GetHeader(hList);
-    if (header) SetWindowTheme(header, darkMode ? L"DarkMode_ItemsView" : L"ItemsView", NULL);
+    hHeader = ListView_GetHeader(hList);
+    if (hHeader) { SetWindowTheme(hHeader, L"", L""); InvalidateRect(hHeader, NULL, TRUE); }
     ListView_SetBkColor(hList, colSurface);
     ListView_SetTextBkColor(hList, colSurface);
     ListView_SetTextColor(hList, colText);
     InvalidateRect(hwnd, NULL, TRUE);
+}
+
+static void AppendSyncSavesMenu(HMENU menu, BOOL enabled) {
+    HMENU sub = CreatePopupMenu();
+    UINT flags = enabled ? MF_STRING : (MF_STRING | MF_GRAYED);
+    AppendMenuW(sub, flags, IDC_SYNC_SAVES, L"Sync saves (bidirectional)...");
+    AppendMenuW(sub, flags, IDC_SYNC_SAVES_UPLOAD, L"Upload only...");
+    AppendMenuW(sub, flags, IDC_SYNC_SAVES_DOWNLOAD, L"Download only...");
+    AppendMenuW(menu, MF_POPUP | (enabled ? 0 : MF_GRAYED), (UINT_PTR)sub, L"Sync saves");
 }
 
 static void BuildGameMenu(HMENU menu) {
@@ -647,7 +734,7 @@ static void BuildGameMenu(HMENU menu) {
         AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
         AppendMenuW(menu, dis, IDC_MOVE, L"Move...");
         AppendMenuW(menu, dis, IDC_IMPORT, L"Import existing install...");
-        AppendMenuW(menu, dis, IDC_SYNC_SAVES, L"Sync saves");
+        AppendSyncSavesMenu(menu, FALSE);
         AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
         AppendMenuW(menu, MF_STRING, IDC_FORCE_REFRESH, L"Force refresh metadata");
         AppendMenuW(menu, dis, IDC_SHORTCUT, L"Create desktop shortcut");
@@ -663,7 +750,7 @@ static void BuildGameMenu(HMENU menu) {
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
     AppendMenuW(menu, g->installed ? MF_STRING : dis, IDC_MOVE, L"Move...");
     AppendMenuW(menu, g->installed ? dis : MF_STRING, IDC_IMPORT, L"Import existing install...");
-    AppendMenuW(menu, g->installed ? MF_STRING : dis, IDC_SYNC_SAVES, L"Sync saves");
+    AppendSyncSavesMenu(menu, g->installed);
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
     AppendMenuW(menu, MF_STRING, IDC_FORCE_REFRESH, L"Force refresh metadata");
     AppendMenuW(menu, MF_STRING, IDC_SHORTCUT, L"Create desktop shortcut");
@@ -675,7 +762,7 @@ static void DispatchMenuCmd(HWND hwnd, int cmd) {
     if (!cmd) return;
     if (cmd == IDC_SHORTCUT) CreateShortcutForSelected(hwnd);
     else if (cmd == IDC_FORCE_REFRESH) RunConsole(hwnd, L"Force refresh metadata", L"list --force-refresh", TRUE, FALSE);
-    else if (cmd == IDC_AUTH) RunConsole(hwnd, L"Legendary Auth", L"auth", FALSE, TRUE);
+    else if (cmd == IDC_AUTH) RunConsole(hwnd, L"Legendary Auth", L"auth", TRUE, TRUE);
     else if (cmd == IDC_EOS_INSTALL_UPDATE || cmd == IDC_EOS_INFO || cmd == IDC_EOS_REMOVE) RunEosAction(hwnd, cmd);
     else if (cmd == IDC_THEME_AUTO) ApplyTheme(hwnd, 0);
     else if (cmd == IDC_THEME_LIGHT) ApplyTheme(hwnd, 1);
@@ -835,6 +922,29 @@ static BOOL Sha256File(const wchar_t *path, wchar_t *hex, size_t cap) {
     BCryptCloseAlgorithmProvider(alg, 0);
     return ok;
 }
+static BOOL ParseVersion(const wchar_t *tag, int v[3]);
+static BOOL CurrentLegendaryVersion(wchar_t *out, size_t cap) {
+    out[0] = 0;
+    if (!LegendaryExeExists()) return FALSE;
+    wchar_t *text = CaptureLegendary(L"-V");
+    if (!text) return FALSE;
+    BOOL ok = FALSE;
+    for (wchar_t *p = text; *p && !ok; p++) {
+        if (*p >= L'0' && *p <= L'9') {
+            wchar_t cand[64]; int n = 0;
+            wchar_t *q = p;
+            while ((*q >= L'0' && *q <= L'9') || *q == L'.') { if (n < 63) cand[n++] = *q; q++; }
+            cand[n] = 0;
+            int v[3];
+            if (wcschr(cand, L'.') && ParseVersion(cand, v)) {
+                _snwprintf(out, cap - 1, L"%d.%d.%d", v[0], v[1], v[2]);
+                ok = TRUE;
+            }
+        }
+    }
+    free(text);
+    return ok;
+}
 static void DownloadLegendary(HWND hwnd) {
     SetStatus(L"Checking latest Legendary release on GitHub...");
     UpdateWindow(hStatus);
@@ -853,8 +963,27 @@ static void DownloadLegendary(HWND hwnd) {
         MessageBoxW(hwnd, L"Latest Legendary release has no legendary_windows_x64.exe asset.", L"LegendaryGUI Downloader", MB_OK | MB_ICONERROR);
         return;
     }
+    wchar_t currentVer[64] = L"";
+    BOOL haveCurrent = CurrentLegendaryVersion(currentVer, 64);
+    if (haveCurrent && tag[0]) {
+        int latest[3], current[3];
+        ParseVersion(tag, latest);
+        ParseVersion(currentVer, current);
+        int cmp = 0;
+        for (int i = 0; i < 3 && !cmp; i++) cmp = (latest[i] > current[i]) - (latest[i] < current[i]);
+        if (cmp <= 0) {
+            wchar_t doneMsg[256];
+            _snwprintf(doneMsg, 255, L"Legendary v%s is already the latest release.", currentVer);
+            MessageBoxW(hwnd, doneMsg, L"Update Legendary", MB_OK | MB_ICONINFORMATION);
+            SetStatus(L"Legendary is up to date.");
+            return;
+        }
+    }
     wchar_t msg[2600];
-    _snwprintf(msg, 2599, L"Download Legendary %s from official GitHub release?\n\n%s\n\nTarget: %s\\legendary_windows_x64.exe\nExisting file will be backed up as .bak.", tag, url, selfDirGlobal);
+    if (haveCurrent)
+        _snwprintf(msg, 2599, L"Update Legendary v%s to %s?\n\n%s\n\nTarget: %s\\legendary_windows_x64.exe\nExisting file will be backed up as .bak.", currentVer, tag, url, selfDirGlobal);
+    else
+        _snwprintf(msg, 2599, L"Download Legendary %s from official GitHub release?\n\n%s\n\nTarget: %s\\legendary_windows_x64.exe\nExisting file will be backed up as .bak.", tag, url, selfDirGlobal);
     if (MessageBoxW(hwnd, msg, L"Get / Update Legendary", MB_YESNO | MB_ICONQUESTION) != IDYES) return;
     wchar_t tmp[MAX_PATH], target[MAX_PATH], backup[MAX_PATH];
     _snwprintf(tmp, MAX_PATH - 1, L"%s\\legendary_windows_x64.exe.download", selfDirGlobal);
@@ -896,7 +1025,8 @@ static void DownloadLegendary(HWND hwnd) {
     wchar_t done[512];
     _snwprintf(done, 511, L"Legendary %s downloaded and verified.\n\n%s", tag, target);
     MessageBoxW(hwnd, done, L"LegendaryGUI Downloader", MB_OK | MB_ICONINFORMATION);
-    SetStatus(L"Legendary updated. Refresh library to continue.");
+    onboardState = 0;
+    RefreshLibrary(hwnd); /* discovers login state: games, or Log in button */
 }
 static BOOL ParseVersion(const wchar_t *tag, int v[3]) {
     const wchar_t *p = tag;
@@ -1125,9 +1255,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         hExe = MakeEdit(hwnd, defaultExe, 12, 32, 430, IDC_EXE);
         wcsncpy(selfDirGlobal, selfDir, MAX_PATH - 1);
         LoadLegendaryBase();
-        MakeLabel(hwnd, L"Install folder", 460, 10, 260);
+        MakeLabel(hwnd, L"Install games to", 460, 10, 260);
         hBase = MakeEdit(hwnd, selfDir[0] ? selfDir : legendaryBase, 460, 32, 260, IDC_BASE);
-        hOverrideBase = CreateWindowW(L"BUTTON", L"Override install folder", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 460, 98, 220, 24, hwnd, (HMENU)IDC_OVERRIDE_BASE, NULL, NULL);
+        hOverrideBase = CreateWindowW(L"BUTTON", L"Use this folder (override Legendary default)", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 460, 98, 340, 24, hwnd, (HMENU)IDC_OVERRIDE_BASE, NULL, NULL);
         MakeButton(hwnd, L"Open folder", 732, 28, 160, IDC_FOLDER);
         MakeLabel(hwnd, L"Search", 12, 74, 60);
         hSearch = MakeEdit(hwnd, L"", 76, 70, 366, IDC_SEARCH);
@@ -1143,17 +1273,20 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         BOOL useDark = darkMode;
         DwmSetWindowAttribute(hwnd, 20, &useDark, sizeof(useDark));
         SetWindowTheme(hList, darkMode ? L"DarkMode_Explorer" : L"Explorer", NULL);
-        HWND header = ListView_GetHeader(hList);
-        if (header) SetWindowTheme(header, darkMode ? L"DarkMode_ItemsView" : L"ItemsView", NULL);
+        hHeader = ListView_GetHeader(hList);
+        /* Header is custom-drawn (NM_CUSTOMDRAW): DarkMode_ItemsView left
+           black text on dark background. Disabling the theme stops the
+           control painting its own text under ours. */
+        if (hHeader) SetWindowTheme(hHeader, L"", L"");
         LVCOLUMNW col; ZeroMemory(&col, sizeof(col)); col.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_FMT;
         col.fmt = LVCFMT_LEFT;
         col.pszText = L"Game"; col.cx = 380; ListView_InsertColumn(hList, 0, &col);
         col.pszText = L"App name"; col.cx = 220; ListView_InsertColumn(hList, 1, &col);
         col.pszText = L"Installed"; col.cx = 90; ListView_InsertColumn(hList, 2, &col);
         col.pszText = L"Achievements"; col.cx = 120; ListView_InsertColumn(hList, 3, &col);
-        col.pszText = L"Release date"; col.cx = 110; ListView_InsertColumn(hList, 4, &col);
+        col.pszText = L"Epic listed"; col.cx = 110; ListView_InsertColumn(hList, 4, &col);
 
-        MakeButton(hwnd, L"Refresh library", 12, 0, 150, IDC_REFRESH);
+        hRefresh = MakeButton(hwnd, L"Refresh library", 12, 0, 150, IDC_REFRESH);
         hPrimary = MakeButton(hwnd, L"Install", 172, 0, 150, IDC_PRIMARY);
         MakeButton(hwnd, L"Game \u25BE", 332, 0, 110, IDC_GAME_MENU);
         MakeButton(hwnd, L"Tools \u25BE", 452, 0, 110, IDC_TOOLS_MENU);
@@ -1166,6 +1299,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (children[i]) SendMessageW(children[i], WM_SETFONT, (WPARAM)font, TRUE);
         }
         Layout(hwnd);
+        UpdateOnboarding();
         return 0;
     }
     case WM_SIZE: {
@@ -1244,15 +1378,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return FALSE;
     }
     case WM_SETTINGCHANGE:
-        DetectTheme();
-        ListView_SetBkColor(hList, colSurface);
-        ListView_SetTextBkColor(hList, colSurface);
-        ListView_SetTextColor(hList, colText);
-        InvalidateRect(hwnd, NULL, TRUE);
+        ApplyTheme(hwnd, themeOverride);
         return 0;
     case WM_COMMAND: {
         int id = LOWORD(wp);
         if (id == IDC_SEARCH && HIWORD(wp) == EN_CHANGE) RenderList();
+        else if (id == IDC_EXE && HIWORD(wp) == EN_CHANGE) { if (onboardState == 2) onboardState = 0; UpdateOnboarding(); }
         else if (id == IDC_INSTALLED_ONLY) { installedOnlyState = !installedOnlyState; InvalidateRect(hInstalledOnly,NULL,TRUE); RenderList(); }
         else if (id == IDC_ACHIEVEMENTS_ONLY) { achievementsOnlyState = !achievementsOnlyState; InvalidateRect(hAchievementsOnly,NULL,TRUE); RenderList(); }
         else if (id == IDC_OVERRIDE_BASE) {
@@ -1261,11 +1392,22 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SetWindowTextW(hBase, overrideBaseState ? selfDirGlobal : legendaryBase);
             InvalidateRect(hOverrideBase,NULL,TRUE);
         }
-        else if (id == IDC_REFRESH) RefreshLibrary(hwnd);
+        else if (id == IDC_REFRESH) {
+            if (!LegendaryExeExists()) {
+#ifdef WITH_DOWNLOADER
+                DownloadLegendary(hwnd);
+#else
+                MessageBoxW(hwnd, L"Legendary itself is required and was not found at the path above.\n\nDownload legendary_windows_x64.exe from github.com/legendary-gl/legendary/releases, put it in the same folder as LegendaryGUI (or edit the legendary.exe path above to point at it), then click Refresh library.\n\nThis offline variant has no download code; the Downloader variant can fetch Legendary for you.", L"Get Legendary", MB_OK | MB_ICONINFORMATION);
+                UpdateOnboarding();
+#endif
+            } else if (onboardState == 2) {
+                RunConsole(hwnd, L"Legendary Auth", L"auth", TRUE, TRUE);
+            } else RefreshLibrary(hwnd);
+        }
         else if (id == IDC_PRIMARY) { Game *g = SelectedGame(); if (g) RunForSelected(hwnd, g->installed ? IDC_LAUNCH : IDC_INSTALL); }
         else if (id == IDC_GAME_MENU) ShowGameMenu(hwnd);
         else if (id == IDC_TOOLS_MENU) ShowToolsMenu(hwnd);
-        else if (id == IDC_AUTH) RunConsole(hwnd, L"Legendary Auth", L"auth", FALSE, TRUE);
+        else if (id == IDC_AUTH) RunConsole(hwnd, L"Legendary Auth", L"auth", TRUE, TRUE);
         else if (id == IDC_FORCE_REFRESH) RunConsole(hwnd, L"Force refresh metadata", L"list --force-refresh", TRUE, FALSE);
         else if (id == IDC_FOLDER) {
             wchar_t base[MAX_PATH]; EffectiveBase(base, MAX_PATH);
@@ -1278,12 +1420,56 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         else if (id == IDC_SELF_UPDATE) SelfUpdate(hwnd);
 #endif
         else if (id == IDC_INSTALL || id == IDC_LAUNCH || id == IDC_UPDATE || id == IDC_UNINSTALL ||
-                 id == IDC_VERIFY || id == IDC_INFO || id == IDC_MOVE || id == IDC_IMPORT || id == IDC_SYNC_SAVES)
+                 id == IDC_VERIFY || id == IDC_INFO || id == IDC_MOVE || id == IDC_IMPORT ||
+                 id == IDC_SYNC_SAVES || id == IDC_SYNC_SAVES_UPLOAD || id == IDC_SYNC_SAVES_DOWNLOAD)
             RunForSelected(hwnd, id);
         return 0;
     }
     case WM_NOTIFY: {
         NMHDR *nm = (NMHDR*)lp;
+        if (hHeader && nm->hwndFrom == hHeader && nm->code == NM_CUSTOMDRAW) {
+            NMCUSTOMDRAW *cd = (NMCUSTOMDRAW*)lp;
+            if (cd->dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
+            if (cd->dwDrawStage == CDDS_ITEMPREPAINT) {
+                int colIdx = (int)cd->dwItemSpec;
+                wchar_t text[64] = L"";
+                HDITEMW hdi; ZeroMemory(&hdi, sizeof(hdi));
+                hdi.mask = HDI_TEXT; hdi.pszText = text; hdi.cchTextMax = 64;
+                Header_GetItem(hHeader, colIdx, &hdi);
+                BOOL pressed = (cd->uItemState & CDIS_SELECTED) != 0;
+                HBRUSH bg = CreateSolidBrush(pressed ? colBorder : colSurface);
+                FillRect(cd->hdc, &cd->rc, bg);
+                DeleteObject(bg);
+                HPEN pen = CreatePen(PS_SOLID, 1, colBorder);
+                HGDIOBJ oldPen = SelectObject(cd->hdc, pen);
+                MoveToEx(cd->hdc, cd->rc.right - 1, cd->rc.top, NULL);
+                LineTo(cd->hdc, cd->rc.right - 1, cd->rc.bottom);
+                MoveToEx(cd->hdc, cd->rc.left, cd->rc.bottom - 1, NULL);
+                LineTo(cd->hdc, cd->rc.right, cd->rc.bottom - 1);
+                SelectObject(cd->hdc, oldPen);
+                DeleteObject(pen);
+                RECT tr = cd->rc; tr.left += 8; tr.right -= 18;
+                SetBkMode(cd->hdc, TRANSPARENT);
+                SetTextColor(cd->hdc, colText);
+                SelectObject(cd->hdc, fontTitle);
+                DrawTextW(cd->hdc, text, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                if (colIdx == sortColumn) {
+                    int cx = cd->rc.right - 11, cy = (cd->rc.top + cd->rc.bottom) / 2;
+                    POINT tri[3];
+                    if (sortAscending) { tri[0]=(POINT){cx-4,cy+2}; tri[1]=(POINT){cx+4,cy+2}; tri[2]=(POINT){cx,cy-3}; }
+                    else { tri[0]=(POINT){cx-4,cy-2}; tri[1]=(POINT){cx+4,cy-2}; tri[2]=(POINT){cx,cy+3}; }
+                    HBRUSH ab = CreateSolidBrush(colAccent);
+                    HPEN ap = CreatePen(PS_SOLID, 1, colAccent);
+                    HGDIOBJ ob = SelectObject(cd->hdc, ab);
+                    HGDIOBJ op = SelectObject(cd->hdc, ap);
+                    Polygon(cd->hdc, tri, 3);
+                    SelectObject(cd->hdc, ob); SelectObject(cd->hdc, op);
+                    DeleteObject(ab); DeleteObject(ap);
+                }
+                return CDRF_SKIPDEFAULT;
+            }
+            return CDRF_DODEFAULT;
+        }
         if (nm->idFrom == IDC_LIST && nm->code == NM_CUSTOMDRAW) {
             NMLVCUSTOMDRAW *cd = (NMLVCUSTOMDRAW*)lp;
             if (cd->nmcd.dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
@@ -1305,6 +1491,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             SortGames();
             RenderList();
+            if (hHeader) InvalidateRect(hHeader, NULL, TRUE);
         }
         if (nm->idFrom == IDC_LIST && nm->code == NM_DBLCLK) {
             Game *g = SelectedGame();
