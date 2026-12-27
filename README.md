@@ -2,7 +2,7 @@
 
 A tiny portable Windows GUI for [Legendary](https://github.com/legendary-gl/legendary), the open-source Epic Games Launcher alternative.
 
-**One C file. Two tiny exe variants, about 63 KB and 71 KB. No installer, no Electron, no Python, no config file, no saved state.**
+**One C file. Two tiny exe variants, about 64 KB and 73 KB. No installer, no Electron, no Python, no config file, no saved state.**
 
 Drop `LegendaryGUI.exe` in a folder, double-click it, and follow the main button — **Get Legendary** if Legendary is missing, **Log in** if it is not authenticated, then **Refresh library** — and install / launch / update / uninstall games without memorising app-name hashes or CLI flags.
 
@@ -13,7 +13,7 @@ Drop `LegendaryGUI.exe` in a folder, double-click it, and follow the main button
 | `LegendaryGUI.exe` | **None of its own** | You already have Legendary and want the smallest, offline GUI. This is the default choice. |
 | `LegendaryGUI-Downloader.exe` | **Yes, click-only** | You want the GUI to fetch/update `legendary_windows_x64.exe` from Legendary's official GitHub Releases into the current folder. |
 
-Both variants have the same library GUI, install-folder override, achievements filter, shortcuts, and light/dark themes. The Downloader variant only adds **Update Legendary** and **Update LegendaryGUI** (self-update) items to the Tools menu. It does not phone home on startup; network access happens only when you click one of those and confirm the download. **Update Legendary** first checks the installed Legendary version (`-V`) against the latest release and says so if already current, otherwise confirms current → latest before downloading. It verifies the GitHub release SHA-256 digest when available, backs up the previous Legendary exe as `.bak`, and self-update renames the running exe to `.old`, moves the new one into place, and relaunches.
+Both variants have the same library GUI, custom install folder, achievements filter, shortcuts, and light/dark themes. The Downloader variant only adds **Update Legendary** and **Update LegendaryGUI** (self-update) items to the Tools menu. It does not phone home on startup; network access happens only when you click one of those and confirm the download. **Update Legendary** first checks the installed Legendary version (`-V`) against the latest release and says so if already current, otherwise confirms current → latest before downloading. It verifies the GitHub release SHA-256 digest when available, backs up the previous Legendary exe as `.bak`, and self-update renames the running exe to `.old`, moves the new one into place, and relaunches.
 
 ![LegendaryGUI icon](src/icon.png)
 
@@ -32,7 +32,7 @@ LegendaryGUI takes the opposite bet: the GUI should be smaller than the screensh
 
 ## What it excels at
 
-- **Portable by default.** Defaults to its own folder. Finds `legendary.exe`, `legendary_windows_x64.exe`, `legendary_windows.exe`, `legendary-win64.exe`, or another `legendary*.exe` beside itself. The **Install games to** field defaults to that same folder, with **Use this folder (override Legendary default)** checked; uncheck it to obey Legendary’s own `install_dir` setting (or Legendary default `~/Games`), and the field greys out.
+- **Portable by default.** Defaults to its own folder. Finds `legendary.exe`, `legendary_windows_x64.exe`, `legendary_windows.exe`, `legendary-win64.exe`, or another `legendary*.exe` beside itself. The **Install games to** field defaults to that same folder, with **Custom install folder** checked; uncheck it to obey Legendary’s own `install_dir` setting (or Legendary default `~/Games`) — the field greys out and reads “Default install location”, and re-checking restores your folder.
 - **Stateless.** No config, no cache, no database, no registry settings. Every run polls Legendary fresh with `list-installed` + `list-games`. Close it and it forgets everything.
 - **Honest operations.** Install, update/repair, launch, auth, verify, move, import, sync-saves, EOS Overlay, and uninstall run in a visible console window, so Legendary progress, prompts, and errors are never hidden behind a spinner. Install/update/uninstall/move/import/EOS actions refresh the library automatically when the console finishes; failures stay visible with their exit code.
 - **First-run onboarding.** The main button is the next step: **Get Legendary** when no Legendary exe is found (Downloader variant downloads it after confirmation; offline variant explains where to get it), **Log in** when Legendary is present but not authenticated (auth console, then automatic refresh), otherwise **Refresh library**. Detection is local only — exe existence plus the last refresh result, no startup network checks.
@@ -63,13 +63,13 @@ LegendaryGUI takes the opposite bet: the GUI should be smaller than the screensh
 
 Double-clicking a game launches it if installed, otherwise starts install.
 
-With **Use this folder (override Legendary default)** checked (default), installs use:
+With **Custom install folder** checked (default), installs use:
 
 ```text
 legendary -y install <app-name> --base-path <install-folder> --skip-sdl
 ```
 
-Uncheck it and the GUI omits `--base-path`, so Legendary uses its own configured `install_dir` or default `~/Games`.
+Uncheck it and the field greys out reading “Default install location” (your folder is remembered for the run and restored if you re-check); the GUI omits `--base-path`, so Legendary uses its own configured `install_dir` or default `~/Games`.
 
 The legendary.exe path and **Install games to** fields are editable for that run only. Nothing is saved.
 

@@ -42,7 +42,7 @@
 #define IDC_THEME_LIGHT 1222
 #define IDC_THEME_DARK 1223
 #define IDC_SELF_UPDATE 1224
-#define LGUI_VERSION L"1.4.0"
+#define LGUI_VERSION L"1.5.0"
 #define IDC_VERIFY 1201
 #define IDC_INFO 1202
 #define IDC_MOVE 1203
@@ -63,6 +63,7 @@ typedef struct {
     int releaseSort;
     BOOL installed;
     BOOL achievements;
+    long long installSize;
 } Game;
 
 static HWND hExe, hBase, hSearch, hInstalledOnly, hAchievementsOnly, hOverrideBase, hList, hStatus, hPrimary, hRefresh, hHeader;
@@ -73,6 +74,7 @@ static void DownloadLegendary(HWND hwnd);
 static void SelfUpdate(HWND hwnd);
 #endif
 static BOOL overrideBaseState = TRUE;
+static wchar_t customBase[MAX_PATH] = L""; /* preserved while unchecked */
 static wchar_t selfDirGlobal[MAX_PATH] = L"";
 static wchar_t legendaryBase[MAX_PATH] = L"";
 static BOOL darkMode = FALSE;
@@ -137,6 +139,12 @@ static int cmpGame(const void *a, const void *b) {
     case 1: result = _wcsicmp(ga->app, gb->app); break;
     case 2: result = (ga->installed > gb->installed) - (ga->installed < gb->installed); break;
     case 3: result = (ga->achievements > gb->achievements) - (ga->achievements < gb->achievements); break;
+    case 5:
+        if (!ga->installSize && !gb->installSize) result = 0;
+        else if (!ga->installSize) return 1; /* unknown sizes always last */
+        else if (!gb->installSize) return -1;
+        else result = (ga->installSize > gb->installSize) - (ga->installSize < gb->installSize);
+        break;
     case 4:
         if (!ga->releaseSort && !gb->releaseSort) result = 0;
         else if (!ga->releaseSort) return 1; /* blank dates always last */
@@ -303,18 +311,67 @@ static void ExtractEpicListedDate(const char *buf, Game *game) {
     if (!found) ExtractDateAt(strstr(buf, "\"creationDate\""), "\"creationDate\"", game);
 }
 
-static void ScanMetadata(void) {
-    wchar_t configDir[MAX_PATH] = L"";
-    if (!GetEnvironmentVariableW(L"LEGENDARY_CONFIG_PATH", configDir, MAX_PATH)) {
-        wchar_t xdg[MAX_PATH] = L"";
-        if (GetEnvironmentVariableW(L"XDG_CONFIG_HOME", xdg, MAX_PATH) && xdg[0]) {
-            _snwprintf(configDir, MAX_PATH - 1, L"%s\\legendary", xdg);
-        } else {
-            wchar_t home[MAX_PATH] = L"";
-            GetEnvironmentVariableW(L"USERPROFILE", home, MAX_PATH);
-            _snwprintf(configDir, MAX_PATH - 1, L"%s\\.config\\legendary", home);
-        }
+static void LegendaryConfigDir(wchar_t *configDir, size_t cap) {
+    configDir[0] = 0;
+    if (GetEnvironmentVariableW(L"LEGENDARY_CONFIG_PATH", configDir, (DWORD)cap) && configDir[0]) return;
+    wchar_t xdg[MAX_PATH] = L"";
+    if (GetEnvironmentVariableW(L"XDG_CONFIG_HOME", xdg, MAX_PATH) && xdg[0]) {
+        _snwprintf(configDir, cap - 1, L"%s\\legendary", xdg);
+        return;
     }
+    wchar_t home[MAX_PATH] = L"";
+    GetEnvironmentVariableW(L"USERPROFILE", home, MAX_PATH);
+    _snwprintf(configDir, cap - 1, L"%s\\.config\\legendary", home);
+}
+
+/* Installed size from Legendary's local installed.json (install_size,
+   bytes). Download size for uninstalled games is NOT cached anywhere:
+   it needs each game's manifest (legendary info/install analysis), i.e.
+   per-game network/CLI work for hundreds of games. Column therefore
+   shows installed size only, blank otherwise -- no fake download sizes,
+   no slow refresh, no folder scanning. */
+static void ScanInstalledSizes(void) {
+    wchar_t configDir[MAX_PATH], path[MAX_PATH];
+    LegendaryConfigDir(configDir, MAX_PATH);
+    _snwprintf(path, MAX_PATH - 1, L"%s\\installed.json", configDir);
+    FILE *f = _wfopen(path, L"rb");
+    if (!f) return;
+    fseek(f, 0, SEEK_END); long size = ftell(f); fseek(f, 0, SEEK_SET);
+    if (size <= 0 || size > 16 * 1024 * 1024) { fclose(f); return; }
+    char *buf = malloc(size + 1);
+    if (!buf) { fclose(f); return; }
+    size_t read = fread(buf, 1, size, f); buf[read] = 0; fclose(f);
+    const char *pos = buf;
+    while ((pos = strstr(pos, "\"app_name\"")) != NULL) {
+        const char *colon = strchr(pos, ':');
+        if (!colon) break;
+        const char *q1 = strchr(colon, '"');
+        if (!q1) break;
+        const char *q2 = strchr(q1 + 1, '"');
+        if (!q2) break;
+        char app[160]; size_t n = (size_t)(q2 - q1 - 1);
+        if (n > 159) n = 159;
+        memcpy(app, q1 + 1, n); app[n] = 0;
+        const char *nextApp = strstr(q2, "\"app_name\"");
+        const char *sz = strstr(q2, "\"install_size\"");
+        if (sz && (!nextApp || sz < nextApp)) {
+            const char *sc = strchr(sz, ':');
+            if (sc) {
+                long long bytes = strtoll(sc + 1, NULL, 10);
+                wchar_t wapp[160];
+                MultiByteToWideChar(CP_UTF8, 0, app, -1, wapp, 160);
+                for (int i = 0; i < gameCount; i++)
+                    if (_wcsicmp(games[i].app, wapp) == 0) games[i].installSize = bytes;
+            }
+        }
+        pos = q2;
+    }
+    free(buf);
+}
+
+static void ScanMetadata(void) {
+    wchar_t configDir[MAX_PATH];
+    LegendaryConfigDir(configDir, MAX_PATH);
     wchar_t pattern[MAX_PATH];
     _snwprintf(pattern, MAX_PATH - 1, L"%s\\metadata\\*.json", configDir);
     WIN32_FIND_DATAW fd;
@@ -376,6 +433,13 @@ static void RenderList(void) {
         ListView_SetItemText(hList, shown, 2, games[i].installed ? L"Yes" : L"");
         ListView_SetItemText(hList, shown, 3, games[i].achievements ? L"Yes" : L"");
         ListView_SetItemText(hList, shown, 4, games[i].releaseDate[0] ? games[i].releaseDate : L"—");
+        wchar_t sizeText[32] = L"—";
+        if (games[i].installSize > 0) {
+            double gib = games[i].installSize / (1024.0 * 1024.0 * 1024.0);
+            if (gib >= 1.0) _snwprintf(sizeText, 31, L"%.2f GiB", gib);
+            else _snwprintf(sizeText, 31, L"%.0f MiB", games[i].installSize / (1024.0 * 1024.0));
+        }
+        ListView_SetItemText(hList, shown, 5, sizeText);
         shown++;
     }
     wchar_t status[256];
@@ -426,6 +490,7 @@ static void RefreshLibrary(HWND hwnd) {
     ParseLegendaryList(library, FALSE);
     free(library);
     ScanMetadata();
+    ScanInstalledSizes();
     SortGames();
     RenderList();
     if (authFailed && gameCount == 0) {
@@ -1256,13 +1321,17 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         wcsncpy(selfDirGlobal, selfDir, MAX_PATH - 1);
         LoadLegendaryBase();
         MakeLabel(hwnd, L"Install games to", 460, 10, 260);
-        hBase = MakeEdit(hwnd, selfDir[0] ? selfDir : legendaryBase, 460, 32, 260, IDC_BASE);
-        hOverrideBase = CreateWindowW(L"BUTTON", L"Use this folder (override Legendary default)", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 460, 98, 340, 24, hwnd, (HMENU)IDC_OVERRIDE_BASE, NULL, NULL);
+        wcsncpy(customBase, selfDir[0] ? selfDir : legendaryBase, MAX_PATH - 1);
+        hBase = MakeEdit(hwnd, customBase, 460, 32, 260, IDC_BASE);
+        /* Checkbox sits directly under its field so Install games to +
+           field + Custom install folder read as one unit. */
+        hOverrideBase = CreateWindowW(L"BUTTON", L"Custom install folder", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 460, 62, 200, 24, hwnd, (HMENU)IDC_OVERRIDE_BASE, NULL, NULL);
         MakeButton(hwnd, L"Open folder", 732, 28, 160, IDC_FOLDER);
         MakeLabel(hwnd, L"Search", 12, 74, 60);
         hSearch = MakeEdit(hwnd, L"", 76, 70, 366, IDC_SEARCH);
-        hInstalledOnly = CreateWindowW(L"BUTTON", L"Installed only", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 460, 72, 125, 24, hwnd, (HMENU)IDC_INSTALLED_ONLY, NULL, NULL);
-        hAchievementsOnly = CreateWindowW(L"BUTTON", L"Achievements only", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 590, 72, 150, 24, hwnd, (HMENU)IDC_ACHIEVEMENTS_ONLY, NULL, NULL);
+        /* Filters group with Search on the left, below it. */
+        hInstalledOnly = CreateWindowW(L"BUTTON", L"Installed only", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 12, 104, 125, 24, hwnd, (HMENU)IDC_INSTALLED_ONLY, NULL, NULL);
+        hAchievementsOnly = CreateWindowW(L"BUTTON", L"Achievements only", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 142, 104, 150, 24, hwnd, (HMENU)IDC_ACHIEVEMENTS_ONLY, NULL, NULL);
 
         hList = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
                                 12, 140, 900, 382, hwnd, (HMENU)IDC_LIST, NULL, NULL);
@@ -1280,11 +1349,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (hHeader) SetWindowTheme(hHeader, L"", L"");
         LVCOLUMNW col; ZeroMemory(&col, sizeof(col)); col.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_FMT;
         col.fmt = LVCFMT_LEFT;
-        col.pszText = L"Game"; col.cx = 380; ListView_InsertColumn(hList, 0, &col);
-        col.pszText = L"App name"; col.cx = 220; ListView_InsertColumn(hList, 1, &col);
-        col.pszText = L"Installed"; col.cx = 90; ListView_InsertColumn(hList, 2, &col);
-        col.pszText = L"Achievements"; col.cx = 120; ListView_InsertColumn(hList, 3, &col);
-        col.pszText = L"Epic listed"; col.cx = 110; ListView_InsertColumn(hList, 4, &col);
+        col.pszText = L"Game"; col.cx = 340; ListView_InsertColumn(hList, 0, &col);
+        col.pszText = L"App name"; col.cx = 180; ListView_InsertColumn(hList, 1, &col);
+        col.pszText = L"Installed"; col.cx = 85; ListView_InsertColumn(hList, 2, &col);
+        col.pszText = L"Achievements"; col.cx = 115; ListView_InsertColumn(hList, 3, &col);
+        col.pszText = L"Epic listed"; col.cx = 105; ListView_InsertColumn(hList, 4, &col);
+        col.pszText = L"Installed size"; col.cx = 110; ListView_InsertColumn(hList, 5, &col);
 
         hRefresh = MakeButton(hwnd, L"Refresh library", 12, 0, 150, IDC_REFRESH);
         hPrimary = MakeButton(hwnd, L"Install", 172, 0, 150, IDC_PRIMARY);
@@ -1387,9 +1457,17 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         else if (id == IDC_INSTALLED_ONLY) { installedOnlyState = !installedOnlyState; InvalidateRect(hInstalledOnly,NULL,TRUE); RenderList(); }
         else if (id == IDC_ACHIEVEMENTS_ONLY) { achievementsOnlyState = !achievementsOnlyState; InvalidateRect(hAchievementsOnly,NULL,TRUE); RenderList(); }
         else if (id == IDC_OVERRIDE_BASE) {
-            overrideBaseState = !overrideBaseState;
-            EnableWindow(hBase, overrideBaseState);
-            SetWindowTextW(hBase, overrideBaseState ? selfDirGlobal : legendaryBase);
+            if (overrideBaseState) {
+                /* Unchecking: keep the typed path, show placeholder. */
+                GetWindowTextW(hBase, customBase, MAX_PATH);
+                overrideBaseState = FALSE;
+                SetWindowTextW(hBase, L"Default install location");
+                EnableWindow(hBase, FALSE);
+            } else {
+                overrideBaseState = TRUE;
+                SetWindowTextW(hBase, customBase[0] ? customBase : selfDirGlobal);
+                EnableWindow(hBase, TRUE);
+            }
             InvalidateRect(hOverrideBase,NULL,TRUE);
         }
         else if (id == IDC_REFRESH) {
@@ -1567,6 +1645,23 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmd, int show) {
         if (DeleteFileW(oldPath)) break;
         Sleep(200);
     }
+    /* Default size: 1020x620 logical, wide enough for all six columns
+       (935px total) without horizontal scrolling, but capped at 80% of
+       the work area so it never dominates small screens (e.g. ROG Ally
+       1600x900). Scaled by system DPI (manifest is PerMonitorV2),
+       centered. Stateless: no saved position/size. */
+    RECT work = {0, 0, 1920, 1080};
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+    int workW = work.right - work.left, workH = work.bottom - work.top;
+    HDC screen = GetDC(NULL);
+    int dpi = screen ? GetDeviceCaps(screen, LOGPIXELSX) : 96;
+    if (screen) ReleaseDC(NULL, screen);
+    if (dpi <= 0) dpi = 96;
+    int winW = 1020 * dpi / 96, winH = 620 * dpi / 96;
+    if (winW > workW * 4 / 5) winW = workW * 4 / 5;
+    if (winH > workH * 4 / 5) winH = workH * 4 / 5;
+    int winX = work.left + (workW - winW) / 2;
+    int winY = work.top + (workH - winH) / 2;
     HWND hwnd = CreateWindowW(L"LegendaryGUI",
 #ifdef WITH_DOWNLOADER
                               L"Legendary GUI v" LGUI_VERSION L" (Downloader)",
@@ -1574,8 +1669,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmd, int show) {
                               L"Legendary GUI v" LGUI_VERSION,
 #endif
                               WS_OVERLAPPEDWINDOW,
-                              CW_USEDEFAULT, CW_USEDEFAULT, 980, 700, NULL, NULL, inst, NULL);
-    ShowWindow(hwnd, show);
+                              winX, winY, winW, winH, NULL, NULL, inst, NULL);
+    /* SW_SHOWNORMAL, not the passed show command: a shortcut set to
+       run maximized must not override the apt default size. */
+    (void)show;
+    ShowWindow(hwnd, SW_SHOWNORMAL);
     UpdateWindow(hwnd);
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
