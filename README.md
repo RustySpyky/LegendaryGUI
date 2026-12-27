@@ -2,7 +2,7 @@
 
 A tiny portable Windows GUI for [Legendary](https://github.com/legendary-gl/legendary), the open-source Epic Games Launcher alternative.
 
-**One C file. Two tiny exe variants, about 50 KB and 56 KB. No installer, no Electron, no Python, no config file, no saved state.**
+**One C file. Two tiny exe variants, about 58 KB and 63 KB. No installer, no Electron, no Python, no config file, no saved state.**
 
 Drop `LegendaryGUI.exe` in the same folder as `legendary.exe` or `legendary_windows_x64.exe`, double-click it, refresh your library, and install / launch / update / uninstall games without memorising app-name hashes or CLI flags.
 
@@ -34,7 +34,10 @@ LegendaryGUI takes the opposite bet: the GUI should be smaller than the screensh
 
 - **Portable by default.** Defaults to its own folder. Finds `legendary.exe`, `legendary_windows_x64.exe`, `legendary_windows.exe`, `legendary-win64.exe`, or another `legendary*.exe` beside itself. **Override install folder** is checked by default and installs into that same folder; uncheck it to obey Legendary’s own `install_dir` setting (or Legendary default `~/Games`).
 - **Stateless.** No config, no cache, no database, no registry settings. Every run polls Legendary fresh with `list-installed` + `list-games`. Close it and it forgets everything.
-- **Honest operations.** Install, update/repair, launch, auth, and uninstall run in a visible console window, so Legendary progress, prompts, and errors are never hidden behind a spinner.
+- **Honest operations.** Install, update/repair, launch, auth, verify, move, import, sync-saves, EOS Overlay, and uninstall run in a visible console window, so Legendary progress, prompts, and errors are never hidden behind a spinner. Install/update/uninstall/move/import/EOS actions refresh the library automatically when the console finishes; failures stay visible with their exit code.
+- **Right-click menu.** Contextual Install/Launch, Update/Repair, Verify, Info, Move, Import, Sync saves, Force refresh metadata, Shortcut, and Uninstall, with invalid actions greyed out.
+- **Sortable columns.** Game, App name, Installed, Achievements, and Release date headers; click to sort, click again to reverse. Release dates come from Legendary's local metadata cache (`pcReleaseDate`/`releaseDate`) when present and show — otherwise.
+- **EOS Overlay.** Install/update, info, and remove from the EOS Overlay button menu.
 - **Library scale.** Search, installed-only, and achievements-only filters handle hundreds of games. Tested against a 557-game library with 2 installed.
 - **Achievements filter without API hammering.** After Refresh, the GUI scans Legendary’s local metadata cache (`~/.config/legendary/metadata/*.json`) for `total_achievements > 0`. It does not query Epic once per game. Requires a Legendary version new enough to populate achievement metadata.
 - **Desktop shortcuts.** Create a Desktop `.lnk` for any game, installed or not. Target is Legendary with `launch <app-name>`, so Epic auth still works and the GUI is bypassed. Icon is best-effort from the installed game folder when available, with Legendary as fallback.
@@ -55,7 +58,7 @@ LegendaryGUI takes the opposite bet: the GUI should be smaller than the screensh
 2. Double-click `LegendaryGUI.exe`.
 3. Click **Refresh library**. If no games appear, click **Login / Auth**, finish Legendary auth in the console, then refresh again.
 4. Search, tick **Installed only** and/or **Achievements only** if wanted, select a game.
-5. **Install**, **Launch**, **Update/Repair**, **Uninstall**, or **Shortcut**.
+5. **Install**, **Launch**, **Update/Repair**, **Uninstall**, **Shortcut**, or **EOS Overlay** — or right-click a game for Verify, Info, Move, Import, Sync saves, and Force refresh metadata.
 
 Double-clicking a game launches it if installed, otherwise starts install.
 
@@ -99,8 +102,8 @@ The icon is code-drawn geometry, generated with simple shapes rather than AI ima
 
 - Windows x64 only.
 - Requires Legendary itself; this is a frontend, not a replacement.
-- No cover art, achievements browser, cloud-save manager, DLC picker, or store browsing. The achievements filter only reads Legendary’s local metadata cache; it is not an achievements browser.
-- Refresh is manual. No background polling, because a tiny button window should not become a resident service.
+- No cover art, achievements browser, DLC picker, or store browsing. Cloud saves are a one-click `sync-saves` console run, not a save manager. The achievements filter only reads Legendary’s local metadata cache; it is not an achievements browser.
+- Refresh is manual (plus automatic refresh after install/update/uninstall/move/import/EOS actions finish). No background polling, because a tiny button window should not become a resident service.
 - Unsigned exe, so Windows SmartScreen may warn on first run.
 
 ## License
