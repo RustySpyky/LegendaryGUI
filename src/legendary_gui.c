@@ -42,7 +42,7 @@
 #define IDC_THEME_LIGHT 1222
 #define IDC_THEME_DARK 1223
 #define IDC_SELF_UPDATE 1224
-#define LGUI_VERSION L"1.3.1"
+#define LGUI_VERSION L"1.3.2"
 #define IDC_VERIFY 1201
 #define IDC_INFO 1202
 #define IDC_MOVE 1203
@@ -415,13 +415,19 @@ static void RunConsoleCommand(HWND hwnd, const wchar_t *title, const wchar_t *co
     wcsncat(cmd, safeTitle, 16383 - wcslen(cmd));
     wcsncat(cmd, L" & ", 16383 - wcslen(cmd));
     wcsncat(cmd, command, 16383 - wcslen(cmd));
-    wcsncat(cmd, L" & set LEGENDARYGUI_EC=%ERRORLEVEL%", 16383 - wcslen(cmd));
+    /* cmd expands %VAR% when the whole /c line is parsed, before anything
+       runs, so %ERRORLEVEL%/%LEGENDARYGUI_EC% here would be stale/literal
+       (v1.3.1 bug: every action reported failure). set /a evaluates
+       ERRORLEVEL at execution time; delayed expansion is enabled only
+       after the real command has run, so ! in game titles/paths in that
+       command is never mangled. */
+    wcsncat(cmd, L" & set /a LEGENDARYGUI_EC=ERRORLEVEL & setlocal EnableDelayedExpansion", 16383 - wcslen(cmd));
     if (pauseAlways) {
         wcsncat(cmd, L" & echo. & echo Done. Press any key to close. & pause >nul", 16383 - wcslen(cmd));
     } else {
-        wcsncat(cmd, L" & if not \"%LEGENDARYGUI_EC%\"==\"0\" (echo. & echo Failed with exit code %LEGENDARYGUI_EC%. Press any key to close. & pause >nul)", 16383 - wcslen(cmd));
+        wcsncat(cmd, L" & if not \"!LEGENDARYGUI_EC!\"==\"0\" (echo. & echo Failed with exit code !LEGENDARYGUI_EC!. Press any key to close. & pause >nul)", 16383 - wcslen(cmd));
     }
-    wcsncat(cmd, L" & exit /b %LEGENDARYGUI_EC%", 16383 - wcslen(cmd));
+    wcsncat(cmd, L" & exit /b !LEGENDARYGUI_EC!", 16383 - wcslen(cmd));
 
     STARTUPINFOW si; PROCESS_INFORMATION pi;
     ZeroMemory(&si, sizeof(si)); ZeroMemory(&pi, sizeof(pi));
