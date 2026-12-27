@@ -2,7 +2,7 @@
 
 A tiny portable Windows GUI for [Legendary](https://github.com/legendary-gl/legendary), the open-source Epic Games Launcher alternative.
 
-**One C file. Two tiny exe variants, about 58 KB and 63 KB. No installer, no Electron, no Python, no config file, no saved state.**
+**One C file. Two tiny exe variants, about 59 KB and 68 KB. No installer, no Electron, no Python, no config file, no saved state.**
 
 Drop `LegendaryGUI.exe` in the same folder as `legendary.exe` or `legendary_windows_x64.exe`, double-click it, refresh your library, and install / launch / update / uninstall games without memorising app-name hashes or CLI flags.
 
@@ -13,7 +13,7 @@ Drop `LegendaryGUI.exe` in the same folder as `legendary.exe` or `legendary_wind
 | `LegendaryGUI.exe` | **None of its own** | You already have Legendary and want the smallest, offline GUI. This is the default choice. |
 | `LegendaryGUI-Downloader.exe` | **Yes, click-only** | You want the GUI to fetch/update `legendary_windows_x64.exe` from Legendary's official GitHub Releases into the current folder. |
 
-Both variants have the same library GUI, install-folder override, achievements filter, shortcuts, and light/dark themes. The Downloader variant only adds an **Update Legendary** button. It does not phone home on startup; network access happens only when you click that button and confirm the download. It verifies the GitHub release SHA-256 digest when available and backs up the previous Legendary exe as `.bak` before replacing it.
+Both variants have the same library GUI, install-folder override, achievements filter, shortcuts, and light/dark themes. The Downloader variant only adds **Update Legendary** and **Update LegendaryGUI** (self-update) items to the Tools menu. It does not phone home on startup; network access happens only when you click one of those and confirm the download. It verifies the GitHub release SHA-256 digest when available, backs up the previous Legendary exe as `.bak`, and self-update renames the running exe to `.old`, moves the new one into place, and relaunches.
 
 ![LegendaryGUI icon](src/icon.png)
 
@@ -35,13 +35,13 @@ LegendaryGUI takes the opposite bet: the GUI should be smaller than the screensh
 - **Portable by default.** Defaults to its own folder. Finds `legendary.exe`, `legendary_windows_x64.exe`, `legendary_windows.exe`, `legendary-win64.exe`, or another `legendary*.exe` beside itself. **Override install folder** is checked by default and installs into that same folder; uncheck it to obey Legendary’s own `install_dir` setting (or Legendary default `~/Games`).
 - **Stateless.** No config, no cache, no database, no registry settings. Every run polls Legendary fresh with `list-installed` + `list-games`. Close it and it forgets everything.
 - **Honest operations.** Install, update/repair, launch, auth, verify, move, import, sync-saves, EOS Overlay, and uninstall run in a visible console window, so Legendary progress, prompts, and errors are never hidden behind a spinner. Install/update/uninstall/move/import/EOS actions refresh the library automatically when the console finishes; failures stay visible with their exit code.
-- **Right-click menu.** Contextual Install/Launch, Update/Repair, Verify, Info, Move, Import, Sync saves, Force refresh metadata, Shortcut, and Uninstall, with invalid actions greyed out.
+- **Four buttons, two menus.** The bottom bar is just Refresh library, a contextual Install/Launch button, **Game ▾**, and **Tools ▾**. Game holds Update/Repair, Verify, Info, Move, Import, Sync saves, Force refresh metadata, Shortcut, and Uninstall; Tools holds Login/Auth, EOS Overlay, Theme, and (Downloader only) the update items. Right-clicking a game opens the same Game menu. Invalid actions are greyed out.
 - **Sortable columns.** Game, App name, Installed, Achievements, and Release date headers; click to sort, click again to reverse. Release dates come from Legendary's local metadata cache (`pcReleaseDate`/`releaseDate`) when present and show — otherwise.
-- **EOS Overlay.** Install/update, info, and remove from the EOS Overlay button menu.
+- **EOS Overlay.** Install/update, info, and remove from Tools ▾ → EOS Overlay.
 - **Library scale.** Search, installed-only, and achievements-only filters handle hundreds of games. Tested against a 557-game library with 2 installed.
 - **Achievements filter without API hammering.** After Refresh, the GUI scans Legendary’s local metadata cache (`~/.config/legendary/metadata/*.json`) for `total_achievements > 0`. It does not query Epic once per game. Requires a Legendary version new enough to populate achievement metadata.
 - **Desktop shortcuts.** Create a Desktop `.lnk` for any game, installed or not. Target is Legendary with `launch <app-name>`, so Epic auth still works and the GUI is bypassed. Icon is best-effort from the installed game folder when available, with Legendary as fallback.
-- **Light and dark.** Follows Windows app theme automatically, with an Auto / Light / Dark toggle for testing or preference. Toggle is not saved, because stateless means stateless.
+- **Light and dark.** Follows Windows app theme automatically, with Auto / Light / Dark under Tools ▾ → Theme. Choice is not saved, because stateless means stateless.
 - **Modern enough.** Segoe UI, flat buttons, embedded multi-size icon, Common Controls v6 manifest, PerMonitorV2 DPI awareness. Not Windows 3.1, not a web app in a trench coat.
 - **Auditable.** The whole program is one readable C file using plain Win32. No telemetry and no bundled runtime. The standard exe has no network code of its own; the Downloader variant compiles in click-only GitHub download code behind a build flag.
 
@@ -56,9 +56,9 @@ LegendaryGUI takes the opposite bet: the GUI should be smaller than the screensh
    ```
 
 2. Double-click `LegendaryGUI.exe`.
-3. Click **Refresh library**. If no games appear, click **Login / Auth**, finish Legendary auth in the console, then refresh again.
+3. Click **Refresh library**. If no games appear, use **Tools ▾ → Login / Auth**, finish Legendary auth in the console, then refresh again.
 4. Search, tick **Installed only** and/or **Achievements only** if wanted, select a game.
-5. **Install**, **Launch**, **Update/Repair**, **Uninstall**, **Shortcut**, or **EOS Overlay** — or right-click a game for Verify, Info, Move, Import, Sync saves, and Force refresh metadata.
+5. Use the contextual **Install/Launch** button, **Game ▾** for everything else about the selected game (or right-click it), and **Tools ▾** for auth, EOS Overlay, theme, and updates.
 
 Double-clicking a game launches it if installed, otherwise starts install.
 

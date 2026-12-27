@@ -35,6 +35,14 @@
 #define IDC_ACHIEVEMENTS_ONLY 1112
 #define IDC_DOWNLOAD_LEGENDARY 1113
 #define IDC_EOS 1114
+#define IDC_PRIMARY 1115
+#define IDC_GAME_MENU 1116
+#define IDC_TOOLS_MENU 1117
+#define IDC_THEME_AUTO 1221
+#define IDC_THEME_LIGHT 1222
+#define IDC_THEME_DARK 1223
+#define IDC_SELF_UPDATE 1224
+#define LGUI_VERSION L"1.3.1"
 #define IDC_VERIFY 1201
 #define IDC_INFO 1202
 #define IDC_MOVE 1203
@@ -55,7 +63,12 @@ typedef struct {
     BOOL achievements;
 } Game;
 
-static HWND hExe, hBase, hSearch, hInstalledOnly, hAchievementsOnly, hOverrideBase, hList, hStatus;
+static HWND hExe, hBase, hSearch, hInstalledOnly, hAchievementsOnly, hOverrideBase, hList, hStatus, hPrimary;
+static void CreateShortcutForSelected(HWND hwnd);
+#ifdef WITH_DOWNLOADER
+static void DownloadLegendary(HWND hwnd);
+static void SelfUpdate(HWND hwnd);
+#endif
 static BOOL overrideBaseState = TRUE;
 static wchar_t selfDirGlobal[MAX_PATH] = L"";
 static wchar_t legendaryBase[MAX_PATH] = L"";
@@ -308,6 +321,15 @@ static void ScanMetadata(void) {
     FindClose(h);
 }
 
+static Game *SelectedGame(void);
+static void UpdatePrimaryButton(void) {
+    if (!hPrimary) return;
+    Game *g = SelectedGame();
+    SetWindowTextW(hPrimary, g && g->installed ? L"Launch" : L"Install");
+    EnableWindow(hPrimary, g != NULL);
+    InvalidateRect(hPrimary, NULL, TRUE);
+}
+
 static void RenderList(void) {
     wchar_t query[256]; GetWindowTextW(hSearch, query, 256);
     BOOL installedOnly = installedOnlyState;
@@ -334,6 +356,7 @@ static void RenderList(void) {
     wchar_t status[256];
     _snwprintf(status, 255, L"%d shown / %d games / %d installed / %d with achievements", shown, gameCount, installedCount, achievementCount);
     SetStatus(status);
+    UpdatePrimaryButton();
 }
 
 static void RefreshLibrary(HWND hwnd) {
@@ -593,16 +616,105 @@ static void RunEosAction(HWND hwnd, int action) {
     }
 }
 
-static void ShowEosMenu(HWND hwnd) {
-    RECT r; GetWindowRect(GetDlgItem(hwnd, IDC_EOS), &r);
-    HMENU menu = CreatePopupMenu();
-    AppendMenuW(menu, MF_STRING, IDC_EOS_INSTALL_UPDATE, L"Install / Update EOS Overlay");
-    AppendMenuW(menu, MF_STRING, IDC_EOS_INFO, L"EOS Overlay info");
+static void ApplyTheme(HWND hwnd, int override) {
+    themeOverride = override;
+    DetectTheme();
+    BOOL useDark = darkMode;
+    DwmSetWindowAttribute(hwnd, 20, &useDark, sizeof(useDark));
+    SetWindowTheme(hList, darkMode ? L"DarkMode_Explorer" : L"Explorer", NULL);
+    HWND header = ListView_GetHeader(hList);
+    if (header) SetWindowTheme(header, darkMode ? L"DarkMode_ItemsView" : L"ItemsView", NULL);
+    ListView_SetBkColor(hList, colSurface);
+    ListView_SetTextBkColor(hList, colSurface);
+    ListView_SetTextColor(hList, colText);
+    InvalidateRect(hwnd, NULL, TRUE);
+}
+
+static void BuildGameMenu(HMENU menu) {
+    Game *g = SelectedGame();
+    UINT dis = MF_STRING | MF_GRAYED;
+    if (!g) {
+        AppendMenuW(menu, dis, IDC_INSTALL, L"Install / Launch");
+        AppendMenuW(menu, dis, IDC_UPDATE, L"Update / Repair");
+        AppendMenuW(menu, dis, IDC_VERIFY, L"Verify files");
+        AppendMenuW(menu, dis, IDC_INFO, L"Info");
+        AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+        AppendMenuW(menu, dis, IDC_MOVE, L"Move...");
+        AppendMenuW(menu, dis, IDC_IMPORT, L"Import existing install...");
+        AppendMenuW(menu, dis, IDC_SYNC_SAVES, L"Sync saves");
+        AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+        AppendMenuW(menu, MF_STRING, IDC_FORCE_REFRESH, L"Force refresh metadata");
+        AppendMenuW(menu, dis, IDC_SHORTCUT, L"Create desktop shortcut");
+        AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+        AppendMenuW(menu, dis, IDC_UNINSTALL, L"Uninstall...");
+        return;
+    }
+    AppendMenuW(menu, MF_STRING, g->installed ? IDC_LAUNCH : IDC_INSTALL,
+                g->installed ? L"Launch" : L"Install");
+    AppendMenuW(menu, g->installed ? MF_STRING : dis, IDC_UPDATE, L"Update / Repair");
+    AppendMenuW(menu, g->installed ? MF_STRING : dis, IDC_VERIFY, L"Verify files");
+    AppendMenuW(menu, MF_STRING, IDC_INFO, L"Info");
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(menu, MF_STRING, IDC_EOS_REMOVE, L"Remove EOS Overlay");
+    AppendMenuW(menu, g->installed ? MF_STRING : dis, IDC_MOVE, L"Move...");
+    AppendMenuW(menu, g->installed ? dis : MF_STRING, IDC_IMPORT, L"Import existing install...");
+    AppendMenuW(menu, g->installed ? MF_STRING : dis, IDC_SYNC_SAVES, L"Sync saves");
+    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(menu, MF_STRING, IDC_FORCE_REFRESH, L"Force refresh metadata");
+    AppendMenuW(menu, MF_STRING, IDC_SHORTCUT, L"Create desktop shortcut");
+    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(menu, g->installed ? MF_STRING : dis, IDC_UNINSTALL, L"Uninstall...");
+}
+
+static void DispatchMenuCmd(HWND hwnd, int cmd) {
+    if (!cmd) return;
+    if (cmd == IDC_SHORTCUT) CreateShortcutForSelected(hwnd);
+    else if (cmd == IDC_FORCE_REFRESH) RunConsole(hwnd, L"Force refresh metadata", L"list --force-refresh", TRUE, FALSE);
+    else if (cmd == IDC_AUTH) RunConsole(hwnd, L"Legendary Auth", L"auth", FALSE, TRUE);
+    else if (cmd == IDC_EOS_INSTALL_UPDATE || cmd == IDC_EOS_INFO || cmd == IDC_EOS_REMOVE) RunEosAction(hwnd, cmd);
+    else if (cmd == IDC_THEME_AUTO) ApplyTheme(hwnd, 0);
+    else if (cmd == IDC_THEME_LIGHT) ApplyTheme(hwnd, 1);
+    else if (cmd == IDC_THEME_DARK) ApplyTheme(hwnd, 2);
+#ifdef WITH_DOWNLOADER
+    else if (cmd == IDC_DOWNLOAD_LEGENDARY) DownloadLegendary(hwnd);
+    else if (cmd == IDC_SELF_UPDATE) SelfUpdate(hwnd);
+#endif
+    else RunForSelected(hwnd, cmd);
+}
+
+static void ShowButtonMenu(HWND hwnd, int buttonId, HMENU menu) {
+    RECT r; GetWindowRect(GetDlgItem(hwnd, buttonId), &r);
     int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_BOTTOMALIGN, r.left, r.top, 0, hwnd, NULL);
     DestroyMenu(menu);
-    if (cmd) RunEosAction(hwnd, cmd);
+    DispatchMenuCmd(hwnd, cmd);
+}
+
+static void ShowGameMenu(HWND hwnd) {
+    HMENU menu = CreatePopupMenu();
+    BuildGameMenu(menu);
+    ShowButtonMenu(hwnd, IDC_GAME_MENU, menu);
+}
+
+static void ShowToolsMenu(HWND hwnd) {
+    HMENU menu = CreatePopupMenu();
+    AppendMenuW(menu, MF_STRING, IDC_AUTH, L"Login / Auth");
+    HMENU eos = CreatePopupMenu();
+    AppendMenuW(eos, MF_STRING, IDC_EOS_INSTALL_UPDATE, L"Install / Update EOS Overlay");
+    AppendMenuW(eos, MF_STRING, IDC_EOS_INFO, L"EOS Overlay info");
+    AppendMenuW(eos, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(eos, MF_STRING, IDC_EOS_REMOVE, L"Remove EOS Overlay...");
+    AppendMenuW(menu, MF_POPUP, (UINT_PTR)eos, L"EOS Overlay");
+    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+    HMENU theme = CreatePopupMenu();
+    AppendMenuW(theme, MF_STRING | (themeOverride == 0 ? MF_CHECKED : 0), IDC_THEME_AUTO, L"Auto");
+    AppendMenuW(theme, MF_STRING | (themeOverride == 1 ? MF_CHECKED : 0), IDC_THEME_LIGHT, L"Light");
+    AppendMenuW(theme, MF_STRING | (themeOverride == 2 ? MF_CHECKED : 0), IDC_THEME_DARK, L"Dark");
+    AppendMenuW(menu, MF_POPUP, (UINT_PTR)theme, L"Theme");
+#ifdef WITH_DOWNLOADER
+    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(menu, MF_STRING, IDC_DOWNLOAD_LEGENDARY, L"Update Legendary");
+    AppendMenuW(menu, MF_STRING, IDC_SELF_UPDATE, L"Update LegendaryGUI");
+#endif
+    ShowButtonMenu(hwnd, IDC_TOOLS_MENU, menu);
 }
 
 
@@ -780,6 +892,101 @@ static void DownloadLegendary(HWND hwnd) {
     MessageBoxW(hwnd, done, L"LegendaryGUI Downloader", MB_OK | MB_ICONINFORMATION);
     SetStatus(L"Legendary updated. Refresh library to continue.");
 }
+static BOOL ParseVersion(const wchar_t *tag, int v[3]) {
+    const wchar_t *p = tag;
+    if (*p == L'v' || *p == L'V') p++;
+    v[0] = v[1] = v[2] = 0;
+    for (int i = 0; i < 3; i++) {
+        if (*p < L'0' || *p > L'9') return i > 0;
+        while (*p >= L'0' && *p <= L'9') v[i] = v[i] * 10 + (*p++ - L'0');
+        if (*p == L'.') p++;
+    }
+    return TRUE;
+}
+static void SelfUpdate(HWND hwnd) {
+    SetStatus(L"Checking latest LegendaryGUI release on GitHub...");
+    UpdateWindow(hStatus);
+    char *json = NULL; DWORD jsonLen = 0;
+    if (!HttpGet(L"https://api.github.com/repos/RustySpyky/LegendaryGUI/releases/latest", &json, &jsonLen)) {
+        MessageBoxW(hwnd, L"Could not reach GitHub latest-release API.", L"LegendaryGUI update", MB_OK | MB_ICONERROR);
+        return;
+    }
+    wchar_t tag[128] = L"", url[2048] = L"", digest[256] = L"";
+    JsonStringAfter(json, "\"tag_name\"", tag, 128);
+    char *asset = strstr(json, "\"LegendaryGUI-Downloader.exe\"");
+    BOOL found = asset && JsonStringAfter(asset, "\"browser_download_url\"", url, 2048);
+    if (asset) JsonStringAfter(asset, "\"digest\"", digest, 256);
+    free(json);
+    if (!found || !tag[0]) {
+        MessageBoxW(hwnd, L"Latest LegendaryGUI release has no LegendaryGUI-Downloader.exe asset.", L"LegendaryGUI update", MB_OK | MB_ICONERROR);
+        return;
+    }
+    int latest[3], current[3];
+    ParseVersion(tag, latest);
+    ParseVersion(LGUI_VERSION, current);
+    int cmp = 0;
+    for (int i = 0; i < 3 && !cmp; i++) cmp = (latest[i] > current[i]) - (latest[i] < current[i]);
+    if (cmp <= 0) {
+        wchar_t msg[256];
+        _snwprintf(msg, 255, L"LegendaryGUI v%s is already the latest release.", LGUI_VERSION);
+        MessageBoxW(hwnd, msg, L"LegendaryGUI update", MB_OK | MB_ICONINFORMATION);
+        SetStatus(L"LegendaryGUI is up to date.");
+        return;
+    }
+    wchar_t selfPath[MAX_PATH] = L"";
+    GetModuleFileNameW(NULL, selfPath, MAX_PATH);
+    wchar_t msg[2600];
+    _snwprintf(msg, 2599, L"Update LegendaryGUI v%s to %s?\n\n%s\n\nTarget: %s\nThe current exe is renamed to .old, the new one takes its place and relaunches.", LGUI_VERSION, tag, url, selfPath);
+    if (MessageBoxW(hwnd, msg, L"Update LegendaryGUI", MB_YESNO | MB_ICONQUESTION) != IDYES) return;
+    wchar_t tmp[MAX_PATH], oldPath[MAX_PATH];
+    _snwprintf(tmp, MAX_PATH - 1, L"%s.new", selfPath);
+    _snwprintf(oldPath, MAX_PATH - 1, L"%s.old", selfPath);
+    SetStatus(L"Downloading LegendaryGUI update...");
+    UpdateWindow(hStatus);
+    char *data = NULL; DWORD dataLen = 0;
+    if (!HttpGet(url, &data, &dataLen) || dataLen < 32768) {
+        free(data);
+        MessageBoxW(hwnd, L"Download failed or file is suspiciously small.", L"LegendaryGUI update", MB_OK | MB_ICONERROR);
+        return;
+    }
+    FILE *f = _wfopen(tmp, L"wb");
+    BOOL wrote = f && fwrite(data, 1, dataLen, f) == dataLen;
+    if (f) fclose(f);
+    free(data);
+    if (!wrote) { DeleteFileW(tmp); MessageBoxW(hwnd, L"Could not write downloaded update.", L"LegendaryGUI update", MB_OK | MB_ICONERROR); return; }
+    if (wcsncmp(digest, L"sha256:", 7) == 0) {
+        wchar_t hex[80] = L"";
+        if (!Sha256File(tmp, hex, 80) || _wcsicmp(hex, digest + 7) != 0) {
+            DeleteFileW(tmp);
+            MessageBoxW(hwnd, L"SHA-256 mismatch. Update deleted, current LegendaryGUI untouched.", L"LegendaryGUI update", MB_OK | MB_ICONERROR);
+            return;
+        }
+    }
+    DeleteFileW(oldPath);
+    if (!MoveFileW(selfPath, oldPath)) {
+        DeleteFileW(tmp);
+        MessageBoxW(hwnd, L"Could not rename the running exe to .old. Update aborted.", L"LegendaryGUI update", MB_OK | MB_ICONERROR);
+        return;
+    }
+    if (!MoveFileW(tmp, selfPath)) {
+        MoveFileW(oldPath, selfPath);
+        DeleteFileW(tmp);
+        MessageBoxW(hwnd, L"Could not move the new exe into place. Previous version restored.", L"LegendaryGUI update", MB_OK | MB_ICONERROR);
+        return;
+    }
+    STARTUPINFOW si; PROCESS_INFORMATION pi;
+    ZeroMemory(&si, sizeof(si)); ZeroMemory(&pi, sizeof(pi));
+    si.cb = sizeof(si);
+    wchar_t cmd[MAX_PATH + 4] = L"";
+    QuoteArg(cmd, MAX_PATH + 4, selfPath);
+    if (CreateProcessW(selfPath, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+        CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+        DestroyWindow(hwnd);
+    } else {
+        MessageBoxW(hwnd, L"Update installed but relaunch failed. Start LegendaryGUI again manually; the .old file can be deleted.", L"LegendaryGUI update", MB_OK | MB_ICONWARNING);
+        DestroyWindow(hwnd);
+    }
+}
 #endif
 
 static void CreateShortcutForSelected(HWND hwnd) {
@@ -916,10 +1123,6 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         hBase = MakeEdit(hwnd, selfDir[0] ? selfDir : legendaryBase, 460, 32, 260, IDC_BASE);
         hOverrideBase = CreateWindowW(L"BUTTON", L"Override install folder", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 460, 98, 220, 24, hwnd, (HMENU)IDC_OVERRIDE_BASE, NULL, NULL);
         MakeButton(hwnd, L"Open folder", 732, 28, 160, IDC_FOLDER);
-        MakeButton(hwnd, L"Theme: Auto", 732, 64, 160, IDC_THEME);
-#ifdef WITH_DOWNLOADER
-        MakeButton(hwnd, L"Update Legendary", 732, 100, 160, IDC_DOWNLOAD_LEGENDARY);
-#endif
         MakeLabel(hwnd, L"Search", 12, 74, 60);
         hSearch = MakeEdit(hwnd, L"", 76, 70, 366, IDC_SEARCH);
         hInstalledOnly = CreateWindowW(L"BUTTON", L"Installed only", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 460, 72, 125, 24, hwnd, (HMENU)IDC_INSTALLED_ONLY, NULL, NULL);
@@ -944,18 +1147,15 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         col.pszText = L"Achievements"; col.cx = 120; ListView_InsertColumn(hList, 3, &col);
         col.pszText = L"Release date"; col.cx = 110; ListView_InsertColumn(hList, 4, &col);
 
-        MakeButton(hwnd, L"Refresh library", 12, 0, 130, IDC_REFRESH);
-        MakeButton(hwnd, L"Login / Auth", 152, 0, 110, IDC_AUTH);
-        MakeButton(hwnd, L"Install", 272, 0, 90, IDC_INSTALL);
-        MakeButton(hwnd, L"Launch", 372, 0, 90, IDC_LAUNCH);
-        MakeButton(hwnd, L"Update/Repair", 472, 0, 120, IDC_UPDATE);
-        MakeButton(hwnd, L"Uninstall", 602, 0, 100, IDC_UNINSTALL);
-        MakeButton(hwnd, L"Shortcut", 712, 0, 90, IDC_SHORTCUT);
-        MakeButton(hwnd, L"EOS Overlay", 812, 0, 110, IDC_EOS);
+        MakeButton(hwnd, L"Refresh library", 12, 0, 150, IDC_REFRESH);
+        hPrimary = MakeButton(hwnd, L"Install", 172, 0, 150, IDC_PRIMARY);
+        MakeButton(hwnd, L"Game \u25BE", 332, 0, 110, IDC_GAME_MENU);
+        MakeButton(hwnd, L"Tools \u25BE", 452, 0, 110, IDC_TOOLS_MENU);
+        EnableWindow(hPrimary, FALSE);
         hStatus = MakeLabel(hwnd, L"Ready. Refresh library to load games.", 12, 0, 800);
         HWND children[] = {hExe,hBase,hSearch,hInstalledOnly,hAchievementsOnly,hOverrideBase,hList,hStatus,
-            GetDlgItem(hwnd,IDC_FOLDER),GetDlgItem(hwnd,IDC_REFRESH),GetDlgItem(hwnd,IDC_AUTH),
-            GetDlgItem(hwnd,IDC_INSTALL),GetDlgItem(hwnd,IDC_LAUNCH),GetDlgItem(hwnd,IDC_UPDATE),GetDlgItem(hwnd,IDC_UNINSTALL),GetDlgItem(hwnd,IDC_SHORTCUT),GetDlgItem(hwnd,IDC_EOS),GetDlgItem(hwnd,IDC_THEME),GetDlgItem(hwnd,IDC_FOLDER),GetDlgItem(hwnd,IDC_DOWNLOAD_LEGENDARY)};
+            GetDlgItem(hwnd,IDC_FOLDER),GetDlgItem(hwnd,IDC_REFRESH),hPrimary,
+            GetDlgItem(hwnd,IDC_GAME_MENU),GetDlgItem(hwnd,IDC_TOOLS_MENU)};
         for (int i = 0; i < (int)(sizeof(children)/sizeof(children[0])); i++) {
             if (children[i]) SendMessageW(children[i], WM_SETFONT, (WPARAM)font, TRUE);
         }
@@ -966,9 +1166,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         Layout(hwnd);
         RECT r; GetClientRect(hwnd, &r);
         int y = r.bottom - 82;
-        int ids[] = {IDC_REFRESH, IDC_AUTH, IDC_INSTALL, IDC_LAUNCH, IDC_UPDATE, IDC_UNINSTALL, IDC_SHORTCUT, IDC_EOS};
-        int xs[] = {12, 152, 272, 372, 472, 602, 712, 812};
-        for (int i = 0; i < 8; i++) {
+        int ids[] = {IDC_REFRESH, IDC_PRIMARY, IDC_GAME_MENU, IDC_TOOLS_MENU};
+        int xs[] = {12, 172, 332, 452};
+        for (int i = 0; i < 4; i++) {
             HWND b = GetDlgItem(hwnd, ids[i]);
             RECT br; GetWindowRect(b, &br);
             MoveWindow(b, xs[i], y, br.right - br.left, 34, TRUE);
@@ -1016,10 +1216,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 DrawTextW(di->hDC,text,-1,&tr,DT_LEFT|DT_VCENTER|DT_SINGLELINE);
                 return TRUE;
             }
-            BOOL primary = (di->CtlID == IDC_INSTALL || di->CtlID == IDC_LAUNCH || di->CtlID == IDC_REFRESH);
+            BOOL primary = (di->CtlID == IDC_PRIMARY || di->CtlID == IDC_REFRESH);
             COLORREF bg = primary ? colAccent : colSurface;
             COLORREF fg = primary ? RGB(24,20,8) : colText;
             if (di->itemState & ODS_SELECTED) bg = primary ? RGB(255,205,82) : colBorder;
+            if (di->itemState & ODS_DISABLED) { bg = colSurface; fg = colMuted; }
             FillRect(di->hDC, &di->rcItem, brushBg);
             HBRUSH brush = CreateSolidBrush(bg);
             HPEN pen = CreatePen(PS_SOLID, 1, bg);
@@ -1055,26 +1256,20 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             InvalidateRect(hOverrideBase,NULL,TRUE);
         }
         else if (id == IDC_REFRESH) RefreshLibrary(hwnd);
+        else if (id == IDC_PRIMARY) { Game *g = SelectedGame(); if (g) RunForSelected(hwnd, g->installed ? IDC_LAUNCH : IDC_INSTALL); }
+        else if (id == IDC_GAME_MENU) ShowGameMenu(hwnd);
+        else if (id == IDC_TOOLS_MENU) ShowToolsMenu(hwnd);
         else if (id == IDC_AUTH) RunConsole(hwnd, L"Legendary Auth", L"auth", FALSE, TRUE);
-        else if (id == IDC_EOS) ShowEosMenu(hwnd);
         else if (id == IDC_FORCE_REFRESH) RunConsole(hwnd, L"Force refresh metadata", L"list --force-refresh", TRUE, FALSE);
         else if (id == IDC_FOLDER) {
             wchar_t base[MAX_PATH]; EffectiveBase(base, MAX_PATH);
             if (overrideBaseState) CreateDirectoryW(base, NULL);
             ShellExecuteW(NULL, L"open", base, NULL, NULL, SW_SHOWNORMAL);
         }
-        else if (id == IDC_THEME) {
-            themeOverride = (themeOverride + 1) % 3;
-            SetWindowTextW(GetDlgItem(hwnd,IDC_THEME), themeOverride==0?L"Theme: Auto":themeOverride==1?L"Theme: Light":L"Theme: Dark");
-            DetectTheme();
-            BOOL useDark = darkMode; DwmSetWindowAttribute(hwnd,20,&useDark,sizeof(useDark));
-            SetWindowTheme(hList, darkMode ? L"DarkMode_Explorer" : L"Explorer", NULL);
-            ListView_SetBkColor(hList,colSurface); ListView_SetTextBkColor(hList,colSurface); ListView_SetTextColor(hList,colText);
-            InvalidateRect(hwnd,NULL,TRUE);
-        }
         else if (id == IDC_SHORTCUT) CreateShortcutForSelected(hwnd);
 #ifdef WITH_DOWNLOADER
         else if (id == IDC_DOWNLOAD_LEGENDARY) DownloadLegendary(hwnd);
+        else if (id == IDC_SELF_UPDATE) SelfUpdate(hwnd);
 #endif
         else if (id == IDC_INSTALL || id == IDC_LAUNCH || id == IDC_UPDATE || id == IDC_UNINSTALL ||
                  id == IDC_VERIFY || id == IDC_INFO || id == IDC_MOVE || id == IDC_IMPORT || id == IDC_SYNC_SAVES)
@@ -1094,6 +1289,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return CDRF_DODEFAULT;
         }
+        if (nm->idFrom == IDC_LIST && nm->code == LVN_ITEMCHANGED) UpdatePrimaryButton();
         if (nm->idFrom == IDC_LIST && nm->code == LVN_COLUMNCLICK) {
             NMLISTVIEW *lv = (NMLISTVIEW*)lp;
             if (lv->iSubItem == sortColumn) sortAscending = !sortAscending;
@@ -1144,32 +1340,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 ListView_SetItemState(hList, item, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
             }
         }
-        Game *g = SelectedGame();
         HMENU menu = CreatePopupMenu();
-        UINT dis = MF_STRING | MF_GRAYED;
-        if (!g) {
-            AppendMenuW(menu, dis, IDC_INSTALL, L"Select a game first");
-        } else {
-            AppendMenuW(menu, MF_STRING, g->installed ? IDC_LAUNCH : IDC_INSTALL,
-                        g->installed ? L"Launch" : L"Install");
-            AppendMenuW(menu, g->installed ? MF_STRING : dis, IDC_UPDATE, L"Update / Repair");
-            AppendMenuW(menu, g->installed ? MF_STRING : dis, IDC_VERIFY, L"Verify files");
-            AppendMenuW(menu, MF_STRING, IDC_INFO, L"Info");
-            AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
-            AppendMenuW(menu, g->installed ? MF_STRING : dis, IDC_MOVE, L"Move...");
-            AppendMenuW(menu, g->installed ? dis : MF_STRING, IDC_IMPORT, L"Import existing install...");
-            AppendMenuW(menu, g->installed ? MF_STRING : dis, IDC_SYNC_SAVES, L"Sync saves");
-            AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
-            AppendMenuW(menu, MF_STRING, IDC_FORCE_REFRESH, L"Force refresh metadata");
-            AppendMenuW(menu, MF_STRING, IDC_SHORTCUT, L"Create desktop shortcut");
-            AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
-            AppendMenuW(menu, g->installed ? MF_STRING : dis, IDC_UNINSTALL, L"Uninstall...");
-        }
+        BuildGameMenu(menu);
         int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, x, y, 0, hwnd, NULL);
         DestroyMenu(menu);
-        if (cmd == IDC_SHORTCUT) CreateShortcutForSelected(hwnd);
-        else if (cmd == IDC_FORCE_REFRESH) RunConsole(hwnd, L"Force refresh metadata", L"list --force-refresh", TRUE, FALSE);
-        else if (cmd) RunForSelected(hwnd, cmd);
+        DispatchMenuCmd(hwnd, cmd);
         return 0;
     }
     case WM_DESTROY:
@@ -1192,7 +1367,20 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmd, int show) {
     wc.hbrBackground = NULL;
     wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));
     RegisterClassW(&wc);
-    HWND hwnd = CreateWindowW(L"LegendaryGUI", L"Legendary GUI", WS_OVERLAPPEDWINDOW,
+    wchar_t selfPath[MAX_PATH] = L"", oldPath[MAX_PATH] = L"";
+    GetModuleFileNameW(NULL, selfPath, MAX_PATH);
+    _snwprintf(oldPath, MAX_PATH - 1, L"%s.old", selfPath);
+    for (int i = 0; i < 10 && GetFileAttributesW(oldPath) != INVALID_FILE_ATTRIBUTES; i++) {
+        if (DeleteFileW(oldPath)) break;
+        Sleep(200);
+    }
+    HWND hwnd = CreateWindowW(L"LegendaryGUI",
+#ifdef WITH_DOWNLOADER
+                              L"Legendary GUI v" LGUI_VERSION L" (Downloader)",
+#else
+                              L"Legendary GUI v" LGUI_VERSION,
+#endif
+                              WS_OVERLAPPEDWINDOW,
                               CW_USEDEFAULT, CW_USEDEFAULT, 980, 700, NULL, NULL, inst, NULL);
     ShowWindow(hwnd, show);
     UpdateWindow(hwnd);
