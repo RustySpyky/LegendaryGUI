@@ -44,6 +44,9 @@
 #define IDC_SELF_UPDATE 1224
 #define IDC_SHEET_CLOSE 1230
 #define IDT_LONG_PRESS 1231
+#define IDC_WIN_MIN 1232
+#define IDC_WIN_MAX 1233
+#define IDC_WIN_CLOSE 1234
 #define LGUI_VERSION L"1.6.0"
 /* Modern is a Downloader-only third variant: touch-first pill rows and a
    long-press bottom sheet for the ROG Ally. There is deliberately no
@@ -102,12 +105,18 @@ static BOOL darkMode = FALSE;
 static BOOL installedOnlyState = FALSE;
 static BOOL achievementsOnlyState = FALSE;
 static int themeOverride = 0; /*0 auto 1 light 2 dark*/
-static COLORREF colBg, colSurface, colText, colMuted, colAccent, colBorder;
-static HBRUSH brushBg = NULL, brushSurface = NULL;
+static COLORREF colBg, colSurface, colText, colMuted, colAccent, colBorder, colField;
+static HBRUSH brushBg = NULL, brushSurface = NULL, brushField = NULL;
 static HFONT fontUI = NULL, fontTitle = NULL;
 #ifdef WITH_MODERN
-static HFONT fontModernTitle = NULL, fontPill = NULL;
+#define MODERN_TITLE_H 40
+static HFONT fontModernTitle = NULL, fontPill = NULL, fontModernLabel = NULL, fontModernField = NULL;
 static HWND hSheet = NULL, hSheetTitle = NULL;
+static HWND hWinMin = NULL, hWinMax = NULL, hWinClose = NULL;
+static HWND modernHover = NULL;   /* button/checkbox under the mouse */
+static HWND modernEditHover = NULL;
+static LRESULT CALLBACK ModernEditProc(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
+static LRESULT CALLBACK ModernButtonProc(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
 static HWND sheetButtons[8];
 static POINT longPressPoint = {0, 0};
 static int longPressItem = -1;
@@ -130,21 +139,23 @@ static void DetectTheme(void) {
     if (themeOverride == 2) darkMode = TRUE;
     if (darkMode) {
 #ifdef WITH_MODERN
-        colBg = RGB(17,19,27); colSurface = RGB(35,39,54); colText = RGB(244,246,251); colMuted = RGB(168,175,193); colAccent = RGB(245,183,49); colBorder = RGB(72,79,99);
+        colBg = RGB(17,19,27); colSurface = RGB(35,39,54); colText = RGB(244,246,251); colMuted = RGB(168,175,193); colAccent = RGB(245,183,49); colBorder = RGB(72,79,99); colField = RGB(35,39,54);
 #else
-        colBg = RGB(24,26,34); colSurface = RGB(36,39,50); colText = RGB(242,244,248); colMuted = RGB(170,176,190); colAccent = RGB(245,183,49); colBorder = RGB(64,69,84);
+        colBg = RGB(24,26,34); colSurface = RGB(36,39,50); colText = RGB(242,244,248); colMuted = RGB(170,176,190); colAccent = RGB(245,183,49); colBorder = RGB(64,69,84); colField = RGB(36,39,50);
 #endif
     } else {
 #ifdef WITH_MODERN
-        colBg = RGB(236,239,246); colSurface = RGB(255,255,255); colText = RGB(26,29,39); colMuted = RGB(94,102,120); colAccent = RGB(196,124,0); colBorder = RGB(205,212,226);
+        colBg = RGB(236,239,246); colSurface = RGB(255,255,255); colText = RGB(26,29,39); colMuted = RGB(94,102,120); colAccent = RGB(196,124,0); colBorder = RGB(198,206,221); colField = RGB(255,255,255);
 #else
-        colBg = RGB(246,247,250); colSurface = RGB(255,255,255); colText = RGB(28,31,40); colMuted = RGB(96,103,120); colAccent = RGB(196,124,0); colBorder = RGB(214,218,228);
+        colBg = RGB(246,247,250); colSurface = RGB(255,255,255); colText = RGB(28,31,40); colMuted = RGB(96,103,120); colAccent = RGB(196,124,0); colBorder = RGB(214,218,228); colField = RGB(255,255,255);
 #endif
     }
     if (brushBg) DeleteObject(brushBg);
     if (brushSurface) DeleteObject(brushSurface);
+    if (brushField) DeleteObject(brushField);
     brushBg = CreateSolidBrush(colBg);
     brushSurface = CreateSolidBrush(colSurface);
+    brushField = CreateSolidBrush(colField);
 }
 
 static Game *games = NULL;
@@ -825,7 +836,12 @@ static void ApplyTheme(HWND hwnd, int override) {
     ListView_SetTextBkColor(hList, colSurface);
 #endif
     ListView_SetTextColor(hList, colText);
+#ifdef WITH_MODERN
+    /* Child frames (rounded edit outlines) repaint too, not just client. */
+    RedrawWindow(hwnd, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME);
+#else
     InvalidateRect(hwnd, NULL, TRUE);
+#endif
 }
 
 static void AppendSyncSavesMenu(HMENU menu, BOOL enabled) {
@@ -1310,24 +1326,44 @@ static void CreateShortcutForSelected(HWND hwnd) {
 }
 
 static HWND MakeLabel(HWND parent, const wchar_t *text, int x, int y, int w) {
-    return CreateWindowW(L"STATIC", text, WS_CHILD | WS_VISIBLE, x, y, w, 20, parent, NULL, NULL, NULL);
+    HWND h = CreateWindowW(L"STATIC", text, WS_CHILD | WS_VISIBLE, x, y, w, 20, parent, NULL, NULL, NULL);
+#ifdef WITH_MODERN
+    if (fontModernLabel) SendMessageW(h, WM_SETFONT, (WPARAM)fontModernLabel, TRUE);
+#endif
+    return h;
 }
 static HWND MakeEdit(HWND parent, const wchar_t *text, int x, int y, int w, int id) {
 #ifdef WITH_MODERN
-    return CreateWindowExW(0, L"EDIT", text, WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, x, y, w, 28, parent, (HMENU)(INT_PTR)id, NULL, NULL);
+    /* Borderless edit; ModernEditProc paints the rounded filled field
+       (non-client area) and insets the text. No classic white box. */
+    HWND h = CreateWindowExW(0, L"EDIT", text, WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, x, y, w, 42, parent, (HMENU)(INT_PTR)id, NULL, NULL);
+    SetWindowSubclass(h, ModernEditProc, 2, 0);
+    SetWindowPos(h, NULL, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+    return h;
 #else
     return CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", text, WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, x, y, w, 26, parent, (HMENU)(INT_PTR)id, NULL, NULL);
 #endif
 }
 static HWND MakeButton(HWND parent, const wchar_t *text, int x, int y, int w, int id) {
+#ifdef WITH_MODERN
+    HWND h = CreateWindowW(L"BUTTON", text, WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, x, y, w, 44, parent, (HMENU)(INT_PTR)id, NULL, NULL);
+    SetWindowSubclass(h, ModernButtonProc, 3, 0);
+    return h;
+#else
     return CreateWindowW(L"BUTTON", text, WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, x, y, w, 34, parent, (HMENU)(INT_PTR)id, NULL, NULL);
+#endif
 }
 
 static void Layout(HWND hwnd) {
     RECT r; GetClientRect(hwnd, &r);
     int w = r.right, h = r.bottom;
 #ifdef WITH_MODERN
-    MoveWindow(hList, 16, 146, w - 32, h - 146 - 96, TRUE);
+    MoveWindow(hList, 16, 204, w - 32, h - 204 - 100, TRUE);
+    if (hWinClose) {
+        MoveWindow(hWinMin, w - 138, 0, 46, MODERN_TITLE_H, TRUE);
+        MoveWindow(hWinMax, w - 92, 0, 46, MODERN_TITLE_H, TRUE);
+        MoveWindow(hWinClose, w - 46, 0, 46, MODERN_TITLE_H, TRUE);
+    }
     if (hList) {
         /* Column = list client width (scrollbar excluded), otherwise the
            column overflows and a stray horizontal scrollbar appears. */
@@ -1337,7 +1373,11 @@ static void Layout(HWND hwnd) {
 #else
     MoveWindow(hList, 12, 140, w - 24, h - 140 - 92, TRUE);
 #endif
+#ifdef WITH_MODERN
+    MoveWindow(hStatus, 16, h - 30, w - 32, 22, TRUE);
+#else
     MoveWindow(hStatus, 12, h - 30, w - 24, 22, TRUE);
+#endif
 #ifdef WITH_MODERN
     LayoutBottomSheet(hwnd);
 #endif
@@ -1359,6 +1399,191 @@ static void FormatInstalledPill(Game *g, wchar_t *out, size_t cap) {
         wcsncpy(out, L"Install", cap - 1);
     }
     out[cap - 1] = 0;
+}
+
+
+static COLORREF BlendColor(COLORREF a, COLORREF b, int pctB) {
+    int r = GetRValue(a) + (GetRValue(b) - GetRValue(a)) * pctB / 100;
+    int g = GetGValue(a) + (GetGValue(b) - GetGValue(a)) * pctB / 100;
+    int bl = GetBValue(a) + (GetBValue(b) - GetBValue(a)) * pctB / 100;
+    return RGB(r, g, bl);
+}
+
+/* Rounded filled Material field. The EDIT itself stays a real edit
+   (typing, paste, selection, cue banner); its non-client area is the
+   padding + rounded outline, painted here. Client bg comes from
+   WM_CTLCOLOREDIT (brushField), matching the fill. */
+static LRESULT CALLBACK ModernEditProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
+                                       UINT_PTR id, DWORD_PTR data) {
+    (void)id; (void)data;
+    BOOL isSearch = (GetDlgCtrlID(hwnd) == IDC_SEARCH);
+    if (msg == WM_NCCALCSIZE) {
+        if (wp) {
+            NCCALCSIZE_PARAMS *nc = (NCCALCSIZE_PARAMS*)lp;
+            nc->rgrc[0].left += isSearch ? 40 : 16;
+            nc->rgrc[0].right -= 14;
+            nc->rgrc[0].top += 10;
+            nc->rgrc[0].bottom -= 10;
+            return 0;
+        }
+    } else if (msg == WM_NCPAINT) {
+        HDC dc = GetWindowDC(hwnd);
+        if (dc) {
+            RECT wr; GetWindowRect(hwnd, &wr);
+            int w = wr.right - wr.left, h = wr.bottom - wr.top;
+            RECT full = {0, 0, w, h};
+            FillRect(dc, &full, brushBg);
+            BOOL focused = (GetFocus() == hwnd);
+            BOOL enabled = IsWindowEnabled(hwnd);
+            COLORREF fill = enabled ? colField : BlendColor(colField, colBg, 55);
+            COLORREF border = !enabled ? colBorder
+                            : focused ? colAccent
+                            : (modernEditHover == hwnd) ? BlendColor(colBorder, colText, 35)
+                            : colBorder;
+            HBRUSH fb = CreateSolidBrush(fill);
+            HPEN bp = CreatePen(PS_SOLID, focused ? 2 : 1, border);
+            HGDIOBJ ob = SelectObject(dc, fb), op = SelectObject(dc, bp);
+            int inset = focused ? 1 : 0;
+            RoundRect(dc, inset, inset, w - inset, h - inset, 24, 24);
+            SelectObject(dc, ob); SelectObject(dc, op);
+            DeleteObject(fb); DeleteObject(bp);
+            if (isSearch) { /* magnifier glyph in the left padding */
+                HPEN mp = CreatePen(PS_SOLID, 2, focused ? colAccent : colMuted);
+                HGDIOBJ omp = SelectObject(dc, mp);
+                HGDIOBJ omb = SelectObject(dc, GetStockObject(NULL_BRUSH));
+                Ellipse(dc, 14, h / 2 - 8, 28, h / 2 + 6);
+                MoveToEx(dc, 26, h / 2 + 4, NULL); LineTo(dc, 32, h / 2 + 10);
+                SelectObject(dc, omp); SelectObject(dc, omb); DeleteObject(mp);
+            }
+            ReleaseDC(hwnd, dc);
+        }
+        return 0;
+    } else if (msg == WM_SETFOCUS || msg == WM_KILLFOCUS) {
+        LRESULT r = DefSubclassProc(hwnd, msg, wp, lp);
+        RedrawWindow(hwnd, NULL, NULL, RDW_FRAME | RDW_INVALIDATE);
+        return r;
+    } else if (msg == WM_MOUSEMOVE) {
+        if (modernEditHover != hwnd) {
+            modernEditHover = hwnd;
+            TRACKMOUSEEVENT tme = { sizeof(tme), TME_LEAVE, hwnd, 0 };
+            TrackMouseEvent(&tme);
+            RedrawWindow(hwnd, NULL, NULL, RDW_FRAME | RDW_INVALIDATE);
+        }
+    } else if (msg == WM_MOUSELEAVE) {
+        if (modernEditHover == hwnd) modernEditHover = NULL;
+        RedrawWindow(hwnd, NULL, NULL, RDW_FRAME | RDW_INVALIDATE);
+        return 0;
+    } else if (msg == WM_ERASEBKGND) {
+        RECT r; GetClientRect(hwnd, &r);
+        FillRect((HDC)wp, &r, brushField);
+        return 1;
+    }
+    return DefSubclassProc(hwnd, msg, wp, lp);
+}
+
+/* Hover tracking for owner-drawn Modern buttons and switches, so
+   WM_DRAWITEM can lighten on hover. Pressed/focus come from itemState. */
+static LRESULT CALLBACK ModernButtonProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
+                                         UINT_PTR id, DWORD_PTR data) {
+    (void)id; (void)data;
+    if (msg == WM_MOUSEMOVE) {
+        if (modernHover != hwnd) {
+            HWND old = modernHover;
+            modernHover = hwnd;
+            TRACKMOUSEEVENT tme = { sizeof(tme), TME_LEAVE, hwnd, 0 };
+            TrackMouseEvent(&tme);
+            if (old) InvalidateRect(old, NULL, TRUE);
+            InvalidateRect(hwnd, NULL, TRUE);
+        }
+    } else if (msg == WM_MOUSELEAVE) {
+        if (modernHover == hwnd) modernHover = NULL;
+        InvalidateRect(hwnd, NULL, TRUE);
+        return 0;
+    }
+    return DefSubclassProc(hwnd, msg, wp, lp);
+}
+
+/* Material switch instead of a classic checkbox square. */
+static void DrawModernSwitch(DRAWITEMSTRUCT *di, const wchar_t *text, BOOL checked) {
+    FillRect(di->hDC, &di->rcItem, brushBg);
+    BOOL hover = (modernHover == di->hwndItem);
+    BOOL pressed = (di->itemState & ODS_SELECTED) != 0;
+    BOOL focused = (di->itemState & ODS_FOCUS) != 0;
+    int cy = (di->rcItem.top + di->rcItem.bottom) / 2;
+    RECT track = { di->rcItem.left + 2, cy - 14, di->rcItem.left + 54, cy + 14 };
+    COLORREF trackBg = checked ? colAccent
+                     : hover ? BlendColor(colBorder, colSurface, 35)
+                     : BlendColor(colBorder, colSurface, 55);
+    if (pressed) trackBg = BlendColor(trackBg, colText, 12);
+    HBRUSH tb = CreateSolidBrush(trackBg);
+    HPEN tp = CreatePen(PS_SOLID, focused ? 2 : 1, focused ? colAccent : trackBg);
+    HGDIOBJ ob = SelectObject(di->hDC, tb), op = SelectObject(di->hDC, tp);
+    RoundRect(di->hDC, track.left, track.top, track.right, track.bottom, 28, 28);
+    int thumbD = pressed ? 20 : 22;
+    int tx = checked ? track.right - 3 - thumbD : track.left + 3;
+    COLORREF thumbBg = checked ? RGB(255,255,255) : colSurface;
+    HBRUSH thb = CreateSolidBrush(thumbBg);
+    HPEN thp = CreatePen(PS_SOLID, 1, checked ? colAccent : colBorder);
+    SelectObject(di->hDC, thb); SelectObject(di->hDC, thp);
+    Ellipse(di->hDC, tx, cy - thumbD / 2, tx + thumbD, cy + thumbD / 2);
+    if (checked) { /* tick inside the thumb */
+        HPEN tick = CreatePen(PS_SOLID, 2, colAccent);
+        SelectObject(di->hDC, tick);
+        MoveToEx(di->hDC, tx + 6, cy, NULL);
+        LineTo(di->hDC, tx + 10, cy + 4);
+        LineTo(di->hDC, tx + 16, cy - 5);
+        SelectObject(di->hDC, op); DeleteObject(tick);
+    }
+    SelectObject(di->hDC, ob); SelectObject(di->hDC, op);
+    DeleteObject(tb); DeleteObject(tp); DeleteObject(thb); DeleteObject(thp);
+    SetBkMode(di->hDC, TRANSPARENT);
+    SetTextColor(di->hDC, colText);
+    SelectObject(di->hDC, fontTitle);
+    RECT tr = di->rcItem; tr.left += 64;
+    DrawTextW(di->hDC, text, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+}
+
+/* Custom title bar glyphs: minimize / maximize-restore / close. */
+static void DrawModernWindowButton(DRAWITEMSTRUCT *di) {
+    BOOL hover = (modernHover == di->hwndItem);
+    BOOL pressed = (di->itemState & ODS_SELECTED) != 0;
+    BOOL isClose = (di->CtlID == IDC_WIN_CLOSE);
+    COLORREF bg = colBg;
+    COLORREF fg = colText;
+    if (hover || pressed) {
+        if (isClose) { bg = pressed ? RGB(190,10,28) : RGB(232,17,35); fg = RGB(255,255,255); }
+        else bg = BlendColor(colBg, colText, pressed ? 18 : 10);
+    }
+    HBRUSH bb = CreateSolidBrush(bg);
+    FillRect(di->hDC, &di->rcItem, bb); DeleteObject(bb);
+    int cx = (di->rcItem.left + di->rcItem.right) / 2;
+    int cy = (di->rcItem.top + di->rcItem.bottom) / 2;
+    HPEN pen = CreatePen(PS_SOLID, 1, fg);
+    HGDIOBJ op = SelectObject(di->hDC, pen);
+    HGDIOBJ ob = SelectObject(di->hDC, GetStockObject(NULL_BRUSH));
+    if (di->CtlID == IDC_WIN_MIN) {
+        MoveToEx(di->hDC, cx - 6, cy, NULL); LineTo(di->hDC, cx + 7, cy);
+    } else if (di->CtlID == IDC_WIN_MAX) {
+        if (IsZoomed(GetParent(di->hwndItem))) {
+            Rectangle(di->hDC, cx - 3, cy - 6, cx + 7, cy + 4);
+            Rectangle(di->hDC, cx - 7, cy - 2, cx + 3, cy + 7);
+            /* knock out overlap so the restore glyph reads cleanly */
+            HBRUSH kb = CreateSolidBrush(bg);
+            RECT kr = { cx - 6, cy - 1, cx + 2, cy + 6 };
+            FillRect(di->hDC, &kr, kb); DeleteObject(kb);
+            Rectangle(di->hDC, cx - 7, cy - 2, cx + 3, cy + 7);
+        } else {
+            Rectangle(di->hDC, cx - 6, cy - 6, cx + 7, cy + 7);
+        }
+    } else { /* close */
+        MoveToEx(di->hDC, cx - 6, cy - 6, NULL); LineTo(di->hDC, cx + 7, cy + 7);
+        MoveToEx(di->hDC, cx + 6, cy - 6, NULL); LineTo(di->hDC, cx - 7, cy + 7);
+    }
+    SelectObject(di->hDC, op); SelectObject(di->hDC, ob); DeleteObject(pen);
+    if (di->itemState & ODS_FOCUS) {
+        RECT fr = di->rcItem; InflateRect(&fr, -3, -3);
+        DrawFocusRect(di->hDC, &fr);
+    }
 }
 
 static void DrawPill(HDC dc, RECT cell, const wchar_t *text, COLORREF bg, COLORREF fg) {
@@ -1469,6 +1694,28 @@ static void DrawModernCard(HDC dc, RECT row, Game *g, BOOL selected) {
     RestoreDC(dc, saved);
 }
 
+static LRESULT CALLBACK ModernSheetProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
+                                        UINT_PTR id, DWORD_PTR data) {
+    (void)id; (void)data;
+    if (msg == WM_ERASEBKGND) {
+        RECT r; GetClientRect(hwnd, &r);
+        FillRect((HDC)wp, &r, brushBg);
+        HBRUSH sb = CreateSolidBrush(colSurface);
+        HPEN sp = CreatePen(PS_SOLID, 1, colBorder);
+        HGDIOBJ ob = SelectObject((HDC)wp, sb), op = SelectObject((HDC)wp, sp);
+        RoundRect((HDC)wp, r.left, r.top, r.right, r.bottom + 28, 28, 28);
+        SelectObject((HDC)wp, ob); SelectObject((HDC)wp, op);
+        DeleteObject(sb); DeleteObject(sp);
+        return 1;
+    }
+    if (msg == WM_CTLCOLORSTATIC) {
+        SetTextColor((HDC)wp, colText);
+        SetBkColor((HDC)wp, colSurface);
+        return (LRESULT)brushSurface;
+    }
+    return DefSubclassProc(hwnd, msg, wp, lp);
+}
+
 static void HideBottomSheet(void) {
     if (hSheet) ShowWindow(hSheet, SW_HIDE);
 }
@@ -1478,7 +1725,7 @@ static void LayoutBottomSheet(HWND hwnd) {
     RECT r; GetClientRect(hwnd, &r);
     int sheetH = 168;
     int y = r.bottom - 92 - sheetH;
-    if (y < 140) y = 140;
+    if (y < 204) y = 204;
     MoveWindow(hSheet, 12, y, r.right - 24, sheetH, TRUE);
     MoveWindow(hSheetTitle, 16, 10, r.right - 56, 28, TRUE);
     int bw = (r.right - 24 - 32 - 3 * 10) / 4;
@@ -1566,6 +1813,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 #ifdef WITH_MODERN
         fontModernTitle = CreateFontW(-19, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
         fontPill = CreateFontW(-14, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+        fontModernLabel = CreateFontW(-13, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+        fontModernField = CreateFontW(-16, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
 #endif
         HFONT font = fontUI;
         wchar_t selfPath[MAX_PATH] = L"", selfDir[MAX_PATH] = L"", defaultExe[MAX_PATH] = L"legendary.exe";
@@ -1602,6 +1851,43 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }
             }
         }
+#ifdef WITH_MODERN
+        /* Frameless: custom title bar occupies the top MODERN_TITLE_H px;
+           header controls sit below it on the same surface. */
+        hWinMin = CreateWindowW(L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 46, MODERN_TITLE_H, hwnd, (HMENU)IDC_WIN_MIN, NULL, NULL);
+        hWinMax = CreateWindowW(L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 46, MODERN_TITLE_H, hwnd, (HMENU)IDC_WIN_MAX, NULL, NULL);
+        hWinClose = CreateWindowW(L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 46, MODERN_TITLE_H, hwnd, (HMENU)IDC_WIN_CLOSE, NULL, NULL);
+        SetWindowSubclass(hWinMin, ModernButtonProc, 3, 0);
+        SetWindowSubclass(hWinMax, ModernButtonProc, 3, 0);
+        SetWindowSubclass(hWinClose, ModernButtonProc, 3, 0);
+        {   /* Win11 rounded corners + glass border colour; harmless no-op
+               on older Windows (attributes simply rejected). */
+            int corner = 2; /* DWMWCP_ROUND */
+            DwmSetWindowAttribute(hwnd, 33, &corner, sizeof(corner));
+            COLORREF bc = colBorder;
+            DwmSetWindowAttribute(hwnd, 34, &bc, sizeof(bc));
+        }
+        MakeLabel(hwnd, L"LEGENDARY.EXE", 18, 48, 200);
+        hExe = MakeEdit(hwnd, defaultExe, 16, 68, 430, IDC_EXE);
+        SendMessageW(hExe, EM_SETCUEBANNER, TRUE, (LPARAM)L"Path to legendary.exe");
+        wcsncpy(selfDirGlobal, selfDir, MAX_PATH - 1);
+        LoadLegendaryBase();
+        MakeLabel(hwnd, L"INSTALL GAMES TO", 464, 48, 260);
+        wcsncpy(customBase, selfDir[0] ? selfDir : legendaryBase, MAX_PATH - 1);
+        hBase = MakeEdit(hwnd, customBase, 462, 68, 260, IDC_BASE);
+        SendMessageW(hBase, EM_SETCUEBANNER, TRUE, (LPARAM)L"Install folder");
+        /* Switch sits directly under its field so Install games to +
+           field + Custom install folder read as one unit. */
+        hOverrideBase = CreateWindowW(L"BUTTON", L"Custom install folder", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 462, 116, 280, 38, hwnd, (HMENU)IDC_OVERRIDE_BASE, NULL, NULL);
+        SetWindowSubclass(hOverrideBase, ModernButtonProc, 3, 0);
+        MakeButton(hwnd, L"Open folder", 734, 67, 160, IDC_FOLDER);
+        hSearch = MakeEdit(hwnd, L"", 16, 116, 430, IDC_SEARCH);
+        SendMessageW(hSearch, EM_SETCUEBANNER, TRUE, (LPARAM)L"Search games\u2026");
+        hInstalledOnly = CreateWindowW(L"BUTTON", L"Installed only", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 16, 162, 190, 38, hwnd, (HMENU)IDC_INSTALLED_ONLY, NULL, NULL);
+        hAchievementsOnly = CreateWindowW(L"BUTTON", L"Achievements only", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 216, 162, 230, 38, hwnd, (HMENU)IDC_ACHIEVEMENTS_ONLY, NULL, NULL);
+        SetWindowSubclass(hInstalledOnly, ModernButtonProc, 3, 0);
+        SetWindowSubclass(hAchievementsOnly, ModernButtonProc, 3, 0);
+#else
         MakeLabel(hwnd, L"legendary.exe", 12, 10, 160);
         hExe = MakeEdit(hwnd, defaultExe, 12, 32, 430, IDC_EXE);
         wcsncpy(selfDirGlobal, selfDir, MAX_PATH - 1);
@@ -1609,29 +1895,17 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         MakeLabel(hwnd, L"Install games to", 460, 10, 260);
         wcsncpy(customBase, selfDir[0] ? selfDir : legendaryBase, MAX_PATH - 1);
         hBase = MakeEdit(hwnd, customBase, 460, 32, 260, IDC_BASE);
-        /* Checkbox sits directly under its field so Install games to +
-           field + Custom install folder read as one unit. */
-#ifdef WITH_MODERN
-        hOverrideBase = CreateWindowW(L"BUTTON", L"Custom install folder", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 460, 62, 230, 24, hwnd, (HMENU)IDC_OVERRIDE_BASE, NULL, NULL);
-#else
         hOverrideBase = CreateWindowW(L"BUTTON", L"Custom install folder", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 460, 62, 200, 24, hwnd, (HMENU)IDC_OVERRIDE_BASE, NULL, NULL);
-#endif
         MakeButton(hwnd, L"Open folder", 732, 28, 160, IDC_FOLDER);
         MakeLabel(hwnd, L"Search", 12, 74, 60);
         hSearch = MakeEdit(hwnd, L"", 76, 70, 366, IDC_SEARCH);
-        /* Filters group with Search on the left, below it. */
-#ifdef WITH_MODERN
-        /* Wide enough for box (30px) + full label; 150 clipped "only". */
-        hInstalledOnly = CreateWindowW(L"BUTTON", L"Installed only", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 12, 104, 145, 24, hwnd, (HMENU)IDC_INSTALLED_ONLY, NULL, NULL);
-        hAchievementsOnly = CreateWindowW(L"BUTTON", L"Achievements only", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 165, 104, 185, 24, hwnd, (HMENU)IDC_ACHIEVEMENTS_ONLY, NULL, NULL);
-#else
         hInstalledOnly = CreateWindowW(L"BUTTON", L"Installed only", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 12, 104, 125, 24, hwnd, (HMENU)IDC_INSTALLED_ONLY, NULL, NULL);
         hAchievementsOnly = CreateWindowW(L"BUTTON", L"Achievements only", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 142, 104, 150, 24, hwnd, (HMENU)IDC_ACHIEVEMENTS_ONLY, NULL, NULL);
 #endif
 
 #ifdef WITH_MODERN
         hList = CreateWindowExW(0, WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_NOCOLUMNHEADER,
-                                16, 146, 900, 382, hwnd, (HMENU)IDC_LIST, NULL, NULL);
+                                16, 204, 900, 320, hwnd, (HMENU)IDC_LIST, NULL, NULL);
 #else
         hList = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
                                 12, 140, 900, 382, hwnd, (HMENU)IDC_LIST, NULL, NULL);
@@ -1679,14 +1953,17 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         /* Material bottom sheet: big touch targets for the selected game.
            Game menu button stays as the discoverable route to the same menu. */
         hSheet = CreateWindowW(L"STATIC", L"", WS_CHILD | SS_LEFT, 12, 0, 900, 168, hwnd, NULL, NULL, NULL);
+        SetWindowSubclass(hSheet, ModernSheetProc, 4, 0);
         hSheetTitle = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE, 16, 10, 800, 28, hSheet, NULL, NULL, NULL);
         const wchar_t *sheetLabels[8] = { L"Launch", L"Update / Repair", L"Verify files", L"Info",
                                           L"Sync saves...", L"Desktop shortcut", L"Uninstall...", L"Close" };
         const int sheetIds[8] = { IDC_PRIMARY, IDC_UPDATE, IDC_VERIFY, IDC_INFO,
                                   IDC_SYNC_SAVES, IDC_SHORTCUT, IDC_UNINSTALL, IDC_SHEET_CLOSE };
-        for (int i = 0; i < 8; i++)
+        for (int i = 0; i < 8; i++) {
             sheetButtons[i] = CreateWindowW(L"BUTTON", sheetLabels[i], WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                                             16, 48, 200, 46, hSheet, (HMENU)(INT_PTR)sheetIds[i], NULL, NULL);
+            SetWindowSubclass(sheetButtons[i], ModernButtonProc, 3, 0);
+        }
         ShowWindow(hSheet, SW_HIDE);
 #endif
         hStatus = MakeLabel(hwnd, L"Ready. Refresh library to load games.", 12, 0, 800);
@@ -1697,6 +1974,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (children[i]) SendMessageW(children[i], WM_SETFONT, (WPARAM)font, TRUE);
         }
 #ifdef WITH_MODERN
+        if (fontModernField) {
+            SendMessageW(hExe, WM_SETFONT, (WPARAM)fontModernField, TRUE);
+            SendMessageW(hBase, WM_SETFONT, (WPARAM)fontModernField, TRUE);
+            SendMessageW(hSearch, WM_SETFONT, (WPARAM)fontModernField, TRUE);
+        }
         if (hSheetTitle) SendMessageW(hSheetTitle, WM_SETFONT, (WPARAM)fontModernTitle, TRUE);
         for (int i = 0; i < 8; i++)
             if (sheetButtons[i]) SendMessageW(sheetButtons[i], WM_SETFONT, (WPARAM)font, TRUE);
@@ -1708,16 +1990,104 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_SIZE: {
         Layout(hwnd);
         RECT r; GetClientRect(hwnd, &r);
-        int y = r.bottom - 82;
-        int ids[] = {IDC_REFRESH, IDC_PRIMARY, IDC_GAME_MENU, IDC_TOOLS_MENU};
+#ifdef WITH_MODERN
+        int y = r.bottom - 88, bh = 44;
+        int xs[] = {16, 176, 336, 456};
+#else
+        int y = r.bottom - 82, bh = 34;
         int xs[] = {12, 172, 332, 452};
+#endif
+        int ids[] = {IDC_REFRESH, IDC_PRIMARY, IDC_GAME_MENU, IDC_TOOLS_MENU};
         for (int i = 0; i < 4; i++) {
             HWND b = GetDlgItem(hwnd, ids[i]);
             RECT br; GetWindowRect(b, &br);
-            MoveWindow(b, xs[i], y, br.right - br.left, 34, TRUE);
+            MoveWindow(b, xs[i], y, br.right - br.left, bh, TRUE);
         }
+#ifdef WITH_MODERN
+        if (hWinMax) InvalidateRect(hWinMax, NULL, TRUE); /* glyph flips */
+#endif
         return 0;
     }
+#ifdef WITH_MODERN
+    /* --- Frameless Modern window: no Windows frame/title bar. Client
+       area fills the window; title bar, drag, resize edges and window
+       buttons are ours. WS_THICKFRAME|WS_SYSMENU|min/max boxes stay in
+       the style so snap, taskbar and Alt-Tab identity are preserved. --- */
+    case WM_NCCALCSIZE: {
+        if (wp) {
+            NCCALCSIZE_PARAMS *nc = (NCCALCSIZE_PARAMS*)lp;
+            if (IsZoomed(hwnd)) {
+                /* Maximized frameless windows overhang the work area by
+                   the frame thickness; inset so nothing is clipped. */
+                int fx = GetSystemMetrics(SM_CXFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER);
+                int fy = GetSystemMetrics(SM_CYFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER);
+                nc->rgrc[0].left += fx; nc->rgrc[0].right -= fx;
+                nc->rgrc[0].top += fy; nc->rgrc[0].bottom -= fy;
+            }
+            return 0;
+        }
+        break;
+    }
+    case WM_NCHITTEST: {
+        POINT pt = { (short)LOWORD(lp), (short)HIWORD(lp) };
+        RECT wr; GetWindowRect(hwnd, &wr);
+        int x = pt.x - wr.left, y = pt.y - wr.top;
+        int w = wr.right - wr.left, h = wr.bottom - wr.top;
+        if (!IsZoomed(hwnd)) {
+            const int edge = 8, corner = 18;
+            BOOL l = x < edge, rgt = x >= w - edge, t = y < edge, b = y >= h - edge;
+            if (t && x < corner) return HTTOPLEFT;
+            if (t && x >= w - corner) return HTTOPRIGHT;
+            if (b && x < corner) return HTBOTTOMLEFT;
+            if (b && x >= w - corner) return HTBOTTOMRIGHT;
+            if (l) return HTLEFT;
+            if (rgt) return HTRIGHT;
+            if (t) return HTTOP;
+            if (b) return HTBOTTOM;
+        }
+        if (y < MODERN_TITLE_H && x < w - 138) return HTCAPTION;
+        return HTCLIENT;
+    }
+    case WM_NCPAINT:
+        return 0;
+    case WM_NCACTIVATE:
+        return TRUE;
+    case WM_GETMINMAXINFO: {
+        MINMAXINFO *mm = (MINMAXINFO*)lp;
+        mm->ptMinTrackSize.x = 940;
+        mm->ptMinTrackSize.y = 520;
+        return 0;
+    }
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hwnd, &ps);
+        RECT r; GetClientRect(hwnd, &r);
+        /* glass title band + hairline, integrated with header surface */
+        RECT band = {0, 0, r.right, MODERN_TITLE_H};
+        COLORREF bandCol = darkMode ? RGB(24,27,38) : RGB(248,249,252);
+        HBRUSH bb = CreateSolidBrush(bandCol);
+        FillRect(dc, &band, bb); DeleteObject(bb);
+        HPEN hair = CreatePen(PS_SOLID, 1, colBorder);
+        HGDIOBJ op = SelectObject(dc, hair);
+        MoveToEx(dc, 0, MODERN_TITLE_H - 1, NULL); LineTo(dc, r.right, MODERN_TITLE_H - 1);
+        if (!IsZoomed(hwnd)) { /* material border edge */
+            HGDIOBJ ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
+            Rectangle(dc, 0, 0, r.right, r.bottom);
+            SelectObject(dc, ob);
+        }
+        SelectObject(dc, op); DeleteObject(hair);
+        HICON icon = LoadIconW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(1));
+        if (icon) DrawIconEx(dc, 14, (MODERN_TITLE_H - 20) / 2, icon, 20, 20, 0, NULL, DI_NORMAL);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, colText);
+        SelectObject(dc, fontTitle);
+        RECT tr = {44, 0, r.right - 146, MODERN_TITLE_H};
+        DrawTextW(dc, L"Legendary GUI v" LGUI_VERSION L" (Modern)", -1, &tr,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+#endif
 
     case WM_ERASEBKGND: {
         RECT r; GetClientRect(hwnd, &r);
@@ -1733,22 +2103,42 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_CTLCOLORSTATIC: {
         HDC dc = (HDC)wp;
+#ifdef WITH_MODERN
+        SetTextColor(dc, ((HWND)lp == hSheetTitle) ? colText : colMuted);
+#else
         SetTextColor(dc, colMuted);
+#endif
         SetBkColor(dc, colBg);
         return (LRESULT)brushBg;
     }
     case WM_CTLCOLOREDIT: {
         HDC dc = (HDC)wp;
+#ifdef WITH_MODERN
+        SetTextColor(dc, IsWindowEnabled((HWND)lp) ? colText : colMuted);
+        SetBkColor(dc, colField);
+        return (LRESULT)brushField;
+#else
         SetTextColor(dc, colText);
         SetBkColor(dc, colSurface);
         return (LRESULT)brushSurface;
+#endif
     }
     case WM_DRAWITEM: {
         DRAWITEMSTRUCT *di = (DRAWITEMSTRUCT*)lp;
         if (di->CtlType == ODT_BUTTON) {
             wchar_t text[128]; GetWindowTextW(di->hwndItem, text, 128);
+#ifdef WITH_MODERN
+            if (di->CtlID == IDC_WIN_MIN || di->CtlID == IDC_WIN_MAX || di->CtlID == IDC_WIN_CLOSE) {
+                DrawModernWindowButton(di);
+                return TRUE;
+            }
+#endif
             if (di->CtlID == IDC_INSTALLED_ONLY || di->CtlID == IDC_ACHIEVEMENTS_ONLY || di->CtlID == IDC_OVERRIDE_BASE) {
                 BOOL checked = (di->CtlID == IDC_INSTALLED_ONLY) ? installedOnlyState : (di->CtlID == IDC_ACHIEVEMENTS_ONLY) ? achievementsOnlyState : overrideBaseState;
+#ifdef WITH_MODERN
+                DrawModernSwitch(di, text, checked);
+                return TRUE;
+#endif
                 FillRect(di->hDC, &di->rcItem, brushBg);
                 RECT box = {di->rcItem.left+2, di->rcItem.top+4, di->rcItem.left+22, di->rcItem.top+24};
                 HBRUSH bb = CreateSolidBrush(checked ? colAccent : colSurface);
@@ -1769,6 +2159,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             BOOL primary = (di->CtlID == IDC_PRIMARY || di->CtlID == IDC_REFRESH);
             COLORREF bg = primary ? colAccent : colSurface;
             COLORREF fg = primary ? RGB(24,20,8) : colText;
+#ifdef WITH_MODERN
+            if (modernHover == di->hwndItem && !(di->itemState & ODS_DISABLED))
+                bg = BlendColor(bg, primary ? RGB(255,255,255) : colAccent, primary ? 14 : 10);
+#endif
             if (di->itemState & ODS_SELECTED) bg = primary ? RGB(255,205,82) : colBorder;
             if (di->itemState & ODS_DISABLED) { bg = colSurface; fg = colMuted; }
             FillRect(di->hDC, &di->rcItem, brushBg);
@@ -1792,6 +2186,17 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SetTextColor(di->hDC, fg);
             SelectObject(di->hDC, fontTitle);
             DrawTextW(di->hDC, text, -1, &di->rcItem, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+#ifdef WITH_MODERN
+            if ((di->itemState & ODS_FOCUS) && !(di->itemState & ODS_DISABLED)) {
+                HPEN fp = CreatePen(PS_SOLID, 2, colAccent);
+                HGDIOBJ ofp = SelectObject(di->hDC, fp);
+                HGDIOBJ ofb = SelectObject(di->hDC, GetStockObject(NULL_BRUSH));
+                RECT fr = di->rcItem; InflateRect(&fr, -2, -2);
+                RoundRect(di->hDC, fr.left, fr.top, fr.right, fr.bottom, 40, 40);
+                SelectObject(di->hDC, ofp); SelectObject(di->hDC, ofb);
+                DeleteObject(fp);
+            }
+#endif
             return TRUE;
         }
         return FALSE;
@@ -1818,6 +2223,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 EnableWindow(hBase, TRUE);
             }
             InvalidateRect(hOverrideBase,NULL,TRUE);
+#ifdef WITH_MODERN
+            RedrawWindow(hBase, NULL, NULL, RDW_FRAME | RDW_INVALIDATE | RDW_ERASE);
+#endif
         }
         else if (id == IDC_REFRESH) {
             if (!LegendaryExeExists()) {
@@ -1832,6 +2240,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             } else RefreshLibrary(hwnd);
         }
         else if (id == IDC_PRIMARY) { Game *g = SelectedGame(); if (g) RunForSelected(hwnd, g->installed ? IDC_LAUNCH : IDC_INSTALL); }
+#ifdef WITH_MODERN
+        else if (id == IDC_WIN_MIN) ShowWindow(hwnd, SW_MINIMIZE);
+        else if (id == IDC_WIN_MAX) ShowWindow(hwnd, IsZoomed(hwnd) ? SW_RESTORE : SW_MAXIMIZE);
+        else if (id == IDC_WIN_CLOSE) PostMessageW(hwnd, WM_CLOSE, 0, 0);
+#endif
 #ifdef WITH_MODERN
         else if (id == IDC_SHEET_CLOSE) HideBottomSheet();
 #endif
@@ -2012,6 +2425,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmd, int show) {
     INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_LISTVIEW_CLASSES };
     InitCommonControlsEx(&icc);
     WNDCLASSW wc; ZeroMemory(&wc, sizeof(wc));
+    wc.style = CS_DBLCLKS;
     wc.lpfnWndProc = WndProc;
     wc.hInstance = inst;
     wc.lpszClassName = L"LegendaryGUI";
@@ -2043,16 +2457,25 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmd, int show) {
     if (winH > workH * 4 / 5) winH = workH * 4 / 5;
     int winX = work.left + (workW - winW) / 2;
     int winY = work.top + (workH - winH) / 2;
-    HWND hwnd = CreateWindowW(L"LegendaryGUI",
 #ifdef WITH_MODERN
+    /* Frameless Material/glass window: no Windows frame or title bar.
+       THICKFRAME+SYSMENU+min/max boxes keep resize, snap, taskbar and
+       Alt-Tab; WM_NCCALCSIZE removes the frame itself. */
+    HWND hwnd = CreateWindowExW(WS_EX_APPWINDOW, L"LegendaryGUI",
                               L"Legendary GUI v" LGUI_VERSION L" (Modern)",
-#elif defined(WITH_DOWNLOADER)
+                              WS_POPUP | WS_THICKFRAME | WS_SYSMENU |
+                              WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_CLIPCHILDREN,
+                              winX, winY, winW, winH, NULL, NULL, inst, NULL);
+#else
+    HWND hwnd = CreateWindowW(L"LegendaryGUI",
+#ifdef WITH_DOWNLOADER
                               L"Legendary GUI v" LGUI_VERSION L" (Downloader)",
 #else
                               L"Legendary GUI v" LGUI_VERSION,
 #endif
                               WS_OVERLAPPEDWINDOW,
                               winX, winY, winW, winH, NULL, NULL, inst, NULL);
+#endif
     /* SW_SHOWNORMAL, not the passed show command: a shortcut set to
        run maximized must not override the apt default size. */
     (void)show;
