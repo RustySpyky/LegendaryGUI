@@ -1328,7 +1328,12 @@ static void Layout(HWND hwnd) {
     int w = r.right, h = r.bottom;
 #ifdef WITH_MODERN
     MoveWindow(hList, 16, 146, w - 32, h - 146 - 96, TRUE);
-    if (hList) ListView_SetColumnWidth(hList, 0, w - 32);
+    if (hList) {
+        /* Column = list client width (scrollbar excluded), otherwise the
+           column overflows and a stray horizontal scrollbar appears. */
+        RECT lc; GetClientRect(hList, &lc);
+        ListView_SetColumnWidth(hList, 0, lc.right > 0 ? lc.right : w - 32);
+    }
 #else
     MoveWindow(hList, 12, 140, w - 24, h - 140 - 92, TRUE);
 #endif
@@ -1396,6 +1401,10 @@ static void DrawPillAt(HDC dc, int right, int cy, const wchar_t *text, COLORREF 
 /* One game = one floating card. No grid, no headers, no hash column:
    title + human subtitle on the left, glass pills on the right. */
 static void DrawModernCard(HDC dc, RECT row, Game *g, BOOL selected) {
+    /* Hard-clip to this item's rect: a partial row at the top of the list
+       must never paint over (or be painted over by) its neighbour. */
+    int saved = SaveDC(dc);
+    IntersectClipRect(dc, row.left, row.top, row.right, row.bottom);
     HBRUSH bg = CreateSolidBrush(colBg);
     FillRect(dc, &row, bg); DeleteObject(bg);
     RECT card = row;
@@ -1417,14 +1426,16 @@ static void DrawModernCard(HDC dc, RECT row, Game *g, BOOL selected) {
     RoundRect(dc, card.left, card.top, card.right, card.bottom, 22, 22);
     SelectObject(dc, ob); SelectObject(dc, op); DeleteObject(cb); DeleteObject(cp);
     HRGN clip = CreateRoundRectRgn(card.left + 1, card.top + 1, card.right, card.bottom, 22, 22);
-    SelectClipRgn(dc, clip);
+    int savedBand = SaveDC(dc);
+    /* Intersect, not replace: keep the item-rect clip from DrawModernCard. */
+    ExtSelectClipRgn(dc, clip, RGN_AND);
     RECT band = card; band.bottom = card.top + (card.bottom - card.top) / 2;
     HBRUSH gb = CreateSolidBrush(glass); FillRect(dc, &band, gb); DeleteObject(gb);
     /* accent spine */
     RECT spine = { card.left, card.top, card.left + 6, card.bottom };
     HBRUSH ab = CreateSolidBrush(g->installed ? colAccent : colBorder);
     FillRect(dc, &spine, ab); DeleteObject(ab);
-    SelectClipRgn(dc, NULL); DeleteObject(clip);
+    RestoreDC(dc, savedBand); DeleteObject(clip);
     /* pills, right aligned: date, trophy, size/install */
     int cy = (card.top + card.bottom) / 2;
     int right = card.right - 18;
@@ -1455,6 +1466,7 @@ static void DrawModernCard(HDC dc, RECT row, Game *g, BOOL selected) {
     SelectObject(dc, fontUI);
     RECT sr = { card.left + 24, card.top + 42, right, card.bottom - 8 };
     DrawTextW(dc, sub, -1, &sr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    RestoreDC(dc, saved);
 }
 
 static void HideBottomSheet(void) {
@@ -1498,6 +1510,21 @@ static LRESULT CALLBACK ModernListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
                                        UINT_PTR id, DWORD_PTR data) {
     (void)id; (void)data;
     HWND parent = GetParent(hwnd);
+    if (msg == WM_ERASEBKGND) {
+        RECT r; GetClientRect(hwnd, &r);
+        FillRect((HDC)wp, &r, brushBg);
+        return 1;
+    }
+    if (msg == WM_VSCROLL || msg == WM_MOUSEWHEEL ||
+        (msg == WM_KEYDOWN && (wp == VK_UP || wp == VK_DOWN || wp == VK_PRIOR ||
+                               wp == VK_NEXT || wp == VK_HOME || wp == VK_END))) {
+        /* The listview scroll-blits old pixels and only repaints the newly
+           exposed strip; with 88px cards that leaves the previous card
+           garbled over the partial top row. Force a full repaint. */
+        LRESULT result = DefSubclassProc(hwnd, msg, wp, lp);
+        InvalidateRect(hwnd, NULL, TRUE);
+        return result;
+    }
     if (msg == WM_LBUTTONDOWN) {
         LVHITTESTINFO hit; ZeroMemory(&hit, sizeof(hit));
         hit.pt.x = (short)LOWORD(lp); hit.pt.y = (short)HIWORD(lp);
@@ -1584,13 +1611,23 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         hBase = MakeEdit(hwnd, customBase, 460, 32, 260, IDC_BASE);
         /* Checkbox sits directly under its field so Install games to +
            field + Custom install folder read as one unit. */
+#ifdef WITH_MODERN
+        hOverrideBase = CreateWindowW(L"BUTTON", L"Custom install folder", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 460, 62, 230, 24, hwnd, (HMENU)IDC_OVERRIDE_BASE, NULL, NULL);
+#else
         hOverrideBase = CreateWindowW(L"BUTTON", L"Custom install folder", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 460, 62, 200, 24, hwnd, (HMENU)IDC_OVERRIDE_BASE, NULL, NULL);
+#endif
         MakeButton(hwnd, L"Open folder", 732, 28, 160, IDC_FOLDER);
         MakeLabel(hwnd, L"Search", 12, 74, 60);
         hSearch = MakeEdit(hwnd, L"", 76, 70, 366, IDC_SEARCH);
         /* Filters group with Search on the left, below it. */
+#ifdef WITH_MODERN
+        /* Wide enough for box (30px) + full label; 150 clipped "only". */
+        hInstalledOnly = CreateWindowW(L"BUTTON", L"Installed only", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 12, 104, 145, 24, hwnd, (HMENU)IDC_INSTALLED_ONLY, NULL, NULL);
+        hAchievementsOnly = CreateWindowW(L"BUTTON", L"Achievements only", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 165, 104, 185, 24, hwnd, (HMENU)IDC_ACHIEVEMENTS_ONLY, NULL, NULL);
+#else
         hInstalledOnly = CreateWindowW(L"BUTTON", L"Installed only", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 12, 104, 125, 24, hwnd, (HMENU)IDC_INSTALLED_ONLY, NULL, NULL);
         hAchievementsOnly = CreateWindowW(L"BUTTON", L"Achievements only", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 142, 104, 150, 24, hwnd, (HMENU)IDC_ACHIEVEMENTS_ONLY, NULL, NULL);
+#endif
 
 #ifdef WITH_MODERN
         hList = CreateWindowExW(0, WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_NOCOLUMNHEADER,
@@ -1685,24 +1722,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_ERASEBKGND: {
         RECT r; GetClientRect(hwnd, &r);
 #ifdef WITH_MODERN
-        /* Soft vertical gradient + accent glow: the glass backdrop. */
-        HDC dc = (HDC)wp;
-        COLORREF top = darkMode ? RGB(26,29,42) : RGB(248,249,252);
-        COLORREF bot = colBg;
-        int steps = 48;
-        for (int i = 0; i < steps; i++) {
-            COLORREF c = RGB(GetRValue(top) + (GetRValue(bot) - GetRValue(top)) * i / steps,
-                             GetGValue(top) + (GetGValue(bot) - GetGValue(top)) * i / steps,
-                             GetBValue(top) + (GetBValue(bot) - GetBValue(top)) * i / steps);
-            RECT band = { r.left, r.top + (r.bottom - r.top) * i / steps,
-                          r.right, r.top + (r.bottom - r.top) * (i + 1) / steps + 1 };
-            HBRUSH b = CreateSolidBrush(c); FillRect(dc, &band, b); DeleteObject(b);
-        }
-        HBRUSH glow = CreateSolidBrush(darkMode ? RGB(44,40,30) : RGB(255,240,205));
-        HPEN gp = CreatePen(PS_SOLID, 1, darkMode ? RGB(44,40,30) : RGB(255,240,205));
-        HGDIOBJ ob = SelectObject(dc, glow); HGDIOBJ op = SelectObject(dc, gp);
-        Ellipse(dc, r.right - 420, -260, r.right + 140, 220);
-        SelectObject(dc, ob); SelectObject(dc, op); DeleteObject(glow); DeleteObject(gp);
+        /* Solid Modern background. The old gradient + glow ellipse sat
+           behind the header controls and mismatched every label/checkbox
+           background, leaving beige rectangles and a pale blob top-right. */
+        FillRect((HDC)wp, &r, brushBg);
 #else
         FillRect((HDC)wp, &r, brushBg);
 #endif
@@ -1886,10 +1909,15 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 int idx = (int)cd->nmcd.lItemlParam;
                 if (idx < 0 || idx >= gameCount) return CDRF_DODEFAULT;
                 BOOL selected = (ListView_GetItemState(hList, (int)cd->nmcd.dwItemSpec, LVIS_SELECTED) & LVIS_SELECTED) != 0;
-                RECT row = cd->nmcd.rc;
+                /* True item bounds, not nmcd.rc (which can be the invalid
+                   strip only after a scroll-blit). */
+                RECT row;
+                if (!ListView_GetItemRect(hList, (int)cd->nmcd.dwItemSpec, &row, LVIR_BOUNDS))
+                    row = cd->nmcd.rc;
                 RECT client; GetClientRect(hList, &client);
                 row.left = client.left; row.right = client.right;
-                DrawModernCard(cd->nmcd.hdc, row, &games[idx], selected);
+                if (row.bottom > client.top && row.top < client.bottom)
+                    DrawModernCard(cd->nmcd.hdc, row, &games[idx], selected);
                 return CDRF_SKIPDEFAULT;
             }
             return CDRF_DODEFAULT;
