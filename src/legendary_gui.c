@@ -129,9 +129,17 @@ static void DetectTheme(void) {
     if (themeOverride == 1) darkMode = FALSE;
     if (themeOverride == 2) darkMode = TRUE;
     if (darkMode) {
+#ifdef WITH_MODERN
+        colBg = RGB(17,19,27); colSurface = RGB(35,39,54); colText = RGB(244,246,251); colMuted = RGB(168,175,193); colAccent = RGB(245,183,49); colBorder = RGB(72,79,99);
+#else
         colBg = RGB(24,26,34); colSurface = RGB(36,39,50); colText = RGB(242,244,248); colMuted = RGB(170,176,190); colAccent = RGB(245,183,49); colBorder = RGB(64,69,84);
+#endif
     } else {
+#ifdef WITH_MODERN
+        colBg = RGB(236,239,246); colSurface = RGB(255,255,255); colText = RGB(26,29,39); colMuted = RGB(94,102,120); colAccent = RGB(196,124,0); colBorder = RGB(205,212,226);
+#else
         colBg = RGB(246,247,250); colSurface = RGB(255,255,255); colText = RGB(28,31,40); colMuted = RGB(96,103,120); colAccent = RGB(196,124,0); colBorder = RGB(214,218,228);
+#endif
     }
     if (brushBg) DeleteObject(brushBg);
     if (brushSurface) DeleteObject(brushSurface);
@@ -809,8 +817,13 @@ static void ApplyTheme(HWND hwnd, int override) {
     SetWindowTheme(hList, darkMode ? L"DarkMode_Explorer" : L"Explorer", NULL);
     hHeader = ListView_GetHeader(hList);
     if (hHeader) { SetWindowTheme(hHeader, L"", L""); InvalidateRect(hHeader, NULL, TRUE); }
+#ifdef WITH_MODERN
+    ListView_SetBkColor(hList, colBg);
+    ListView_SetTextBkColor(hList, colBg);
+#else
     ListView_SetBkColor(hList, colSurface);
     ListView_SetTextBkColor(hList, colSurface);
+#endif
     ListView_SetTextColor(hList, colText);
     InvalidateRect(hwnd, NULL, TRUE);
 }
@@ -1300,7 +1313,11 @@ static HWND MakeLabel(HWND parent, const wchar_t *text, int x, int y, int w) {
     return CreateWindowW(L"STATIC", text, WS_CHILD | WS_VISIBLE, x, y, w, 20, parent, NULL, NULL, NULL);
 }
 static HWND MakeEdit(HWND parent, const wchar_t *text, int x, int y, int w, int id) {
+#ifdef WITH_MODERN
+    return CreateWindowExW(0, L"EDIT", text, WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, x, y, w, 28, parent, (HMENU)(INT_PTR)id, NULL, NULL);
+#else
     return CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", text, WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, x, y, w, 26, parent, (HMENU)(INT_PTR)id, NULL, NULL);
+#endif
 }
 static HWND MakeButton(HWND parent, const wchar_t *text, int x, int y, int w, int id) {
     return CreateWindowW(L"BUTTON", text, WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, x, y, w, 34, parent, (HMENU)(INT_PTR)id, NULL, NULL);
@@ -1309,7 +1326,12 @@ static HWND MakeButton(HWND parent, const wchar_t *text, int x, int y, int w, in
 static void Layout(HWND hwnd) {
     RECT r; GetClientRect(hwnd, &r);
     int w = r.right, h = r.bottom;
+#ifdef WITH_MODERN
+    MoveWindow(hList, 16, 146, w - 32, h - 146 - 96, TRUE);
+    if (hList) ListView_SetColumnWidth(hList, 0, w - 32);
+#else
     MoveWindow(hList, 12, 140, w - 24, h - 140 - 92, TRUE);
+#endif
     MoveWindow(hStatus, 12, h - 30, w - 24, 22, TRUE);
 #ifdef WITH_MODERN
     LayoutBottomSheet(hwnd);
@@ -1350,6 +1372,89 @@ static void DrawPill(HDC dc, RECT cell, const wchar_t *text, COLORREF bg, COLORR
     SetTextColor(dc, fg);
     SelectObject(dc, fontPill ? fontPill : fontTitle);
     DrawTextW(dc, text, -1, &pill, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+}
+
+static int PillWidth(HDC dc, const wchar_t *text) {
+    SIZE sz; SelectObject(dc, fontPill ? fontPill : fontTitle);
+    GetTextExtentPoint32W(dc, text, (int)wcslen(text), &sz);
+    return sz.cx + 28;
+}
+static void DrawPillAt(HDC dc, int right, int cy, const wchar_t *text, COLORREF bg, COLORREF fg) {
+    int w = PillWidth(dc, text);
+    RECT pill = { right - w, cy - 16, right, cy + 16 };
+    HBRUSH brush = CreateSolidBrush(bg);
+    HPEN pen = CreatePen(PS_SOLID, 1, bg);
+    HGDIOBJ ob = SelectObject(dc, brush);
+    HGDIOBJ op = SelectObject(dc, pen);
+    RoundRect(dc, pill.left, pill.top, pill.right, pill.bottom, 32, 32);
+    SelectObject(dc, ob); SelectObject(dc, op);
+    DeleteObject(brush); DeleteObject(pen);
+    SetBkMode(dc, TRANSPARENT); SetTextColor(dc, fg);
+    SelectObject(dc, fontPill ? fontPill : fontTitle);
+    DrawTextW(dc, text, -1, &pill, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+}
+/* One game = one floating card. No grid, no headers, no hash column:
+   title + human subtitle on the left, glass pills on the right. */
+static void DrawModernCard(HDC dc, RECT row, Game *g, BOOL selected) {
+    HBRUSH bg = CreateSolidBrush(colBg);
+    FillRect(dc, &row, bg); DeleteObject(bg);
+    RECT card = row;
+    card.left += 4; card.right -= 10; card.top += 5; card.bottom -= 5;
+    /* soft shadow */
+    RECT shadow = card; OffsetRect(&shadow, 0, 3);
+    HBRUSH sh = CreateSolidBrush(darkMode ? RGB(10,11,16) : RGB(205,211,224));
+    HPEN shp = CreatePen(PS_SOLID, 1, darkMode ? RGB(10,11,16) : RGB(205,211,224));
+    HGDIOBJ ob = SelectObject(dc, sh); HGDIOBJ op = SelectObject(dc, shp);
+    RoundRect(dc, shadow.left, shadow.top, shadow.right, shadow.bottom, 22, 22);
+    SelectObject(dc, ob); SelectObject(dc, op); DeleteObject(sh); DeleteObject(shp);
+    /* glass surface: lighter top band over the card body */
+    COLORREF body = selected ? (darkMode ? RGB(54,50,38) : RGB(255,243,214)) : colSurface;
+    COLORREF glass = selected ? (darkMode ? RGB(66,60,44) : RGB(255,248,228))
+                              : (darkMode ? RGB(46,51,68) : RGB(255,255,255));
+    HBRUSH cb = CreateSolidBrush(body);
+    HPEN cp = CreatePen(PS_SOLID, selected ? 2 : 1, selected ? colAccent : colBorder);
+    ob = SelectObject(dc, cb); op = SelectObject(dc, cp);
+    RoundRect(dc, card.left, card.top, card.right, card.bottom, 22, 22);
+    SelectObject(dc, ob); SelectObject(dc, op); DeleteObject(cb); DeleteObject(cp);
+    HRGN clip = CreateRoundRectRgn(card.left + 1, card.top + 1, card.right, card.bottom, 22, 22);
+    SelectClipRgn(dc, clip);
+    RECT band = card; band.bottom = card.top + (card.bottom - card.top) / 2;
+    HBRUSH gb = CreateSolidBrush(glass); FillRect(dc, &band, gb); DeleteObject(gb);
+    /* accent spine */
+    RECT spine = { card.left, card.top, card.left + 6, card.bottom };
+    HBRUSH ab = CreateSolidBrush(g->installed ? colAccent : colBorder);
+    FillRect(dc, &spine, ab); DeleteObject(ab);
+    SelectClipRgn(dc, NULL); DeleteObject(clip);
+    /* pills, right aligned: date, trophy, size/install */
+    int cy = (card.top + card.bottom) / 2;
+    int right = card.right - 18;
+    const wchar_t *date = g->releaseDate[0] ? g->releaseDate : L"—";
+    DrawPillAt(dc, right, cy, date, darkMode ? RGB(52,57,74) : RGB(232,236,244), colText);
+    right -= PillWidth(dc, date) + 10;
+    if (g->achievements) {
+        DrawPillAt(dc, right, cy, L"\U0001F3C6 Trophy", colAccent, RGB(24,20,8));
+        right -= PillWidth(dc, L"\U0001F3C6 Trophy") + 10;
+    }
+    wchar_t pill[40]; FormatInstalledPill(g, pill, 40);
+    DrawPillAt(dc, right, cy, pill,
+               g->installed ? (darkMode ? RGB(52,57,74) : RGB(232,236,244)) : colAccent,
+               g->installed ? colText : RGB(24,20,8));
+    right -= PillWidth(dc, pill) + 18;
+    /* title + subtitle */
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, colText);
+    SelectObject(dc, fontModernTitle ? fontModernTitle : fontTitle);
+    RECT tr = { card.left + 24, card.top + 10, right, card.top + 42 };
+    DrawTextW(dc, g->title, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    wchar_t sub[160];
+    _snwprintf(sub, 159, L"%s%s%s", g->installed ? L"Installed" : L"Not installed",
+               g->achievements ? L"  ·  Achievements" : L"",
+               g->releaseDate[0] ? L"  ·  Epic listed " : L"");
+    if (g->releaseDate[0]) wcsncat(sub, g->releaseDate, 159 - wcslen(sub));
+    SetTextColor(dc, colMuted);
+    SelectObject(dc, fontUI);
+    RECT sr = { card.left + 24, card.top + 42, right, card.bottom - 8 };
+    DrawTextW(dc, sub, -1, &sr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 }
 
 static void HideBottomSheet(void) {
@@ -1487,17 +1592,25 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         hInstalledOnly = CreateWindowW(L"BUTTON", L"Installed only", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 12, 104, 125, 24, hwnd, (HMENU)IDC_INSTALLED_ONLY, NULL, NULL);
         hAchievementsOnly = CreateWindowW(L"BUTTON", L"Achievements only", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 142, 104, 150, 24, hwnd, (HMENU)IDC_ACHIEVEMENTS_ONLY, NULL, NULL);
 
+#ifdef WITH_MODERN
+        hList = CreateWindowExW(0, WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_NOCOLUMNHEADER,
+                                16, 146, 900, 382, hwnd, (HMENU)IDC_LIST, NULL, NULL);
+#else
         hList = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
                                 12, 140, 900, 382, hwnd, (HMENU)IDC_LIST, NULL, NULL);
+#endif
         ListView_SetExtendedListViewStyle(hList, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
 #ifdef WITH_MODERN
-        /* Tall touch rows: a 1x58 image list sets report-view row height. */
-        HIMAGELIST rowHeight = ImageList_Create(1, 58, ILC_COLOR32, 1, 1);
+        /* Card rows: a 1x88 image list sets report-view row height. */
+        HIMAGELIST rowHeight = ImageList_Create(1, 88, ILC_COLOR32, 1, 1);
         if (rowHeight) ListView_SetImageList(hList, rowHeight, LVSIL_SMALL);
         SetWindowSubclass(hList, ModernListProc, 1, 0);
-#endif
+        ListView_SetBkColor(hList, colBg);
+        ListView_SetTextBkColor(hList, colBg);
+#else
         ListView_SetBkColor(hList, colSurface);
         ListView_SetTextBkColor(hList, colSurface);
+#endif
         ListView_SetTextColor(hList, colText);
         BOOL useDark = darkMode;
         DwmSetWindowAttribute(hwnd, 20, &useDark, sizeof(useDark));
@@ -1510,11 +1623,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         LVCOLUMNW col; ZeroMemory(&col, sizeof(col)); col.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_FMT;
         col.fmt = LVCFMT_LEFT;
 #ifdef WITH_MODERN
-        col.pszText = L"Game"; col.cx = 430; ListView_InsertColumn(hList, 0, &col);
-        col.pszText = L"App name"; col.cx = 150; ListView_InsertColumn(hList, 1, &col);
-        col.pszText = L"Size / Install"; col.cx = 130; ListView_InsertColumn(hList, 2, &col);
-        col.pszText = L"Trophy"; col.cx = 130; ListView_InsertColumn(hList, 3, &col);
-        col.pszText = L"Epic listed"; col.cx = 105; ListView_InsertColumn(hList, 4, &col);
+        /* Single full-width column; the card draws everything itself. */
+        col.pszText = L""; col.cx = 900; ListView_InsertColumn(hList, 0, &col);
 #else
         col.pszText = L"Game"; col.cx = 420; ListView_InsertColumn(hList, 0, &col);
         col.pszText = L"App name"; col.cx = 195; ListView_InsertColumn(hList, 1, &col);
@@ -1574,7 +1684,28 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_ERASEBKGND: {
         RECT r; GetClientRect(hwnd, &r);
+#ifdef WITH_MODERN
+        /* Soft vertical gradient + accent glow: the glass backdrop. */
+        HDC dc = (HDC)wp;
+        COLORREF top = darkMode ? RGB(26,29,42) : RGB(248,249,252);
+        COLORREF bot = colBg;
+        int steps = 48;
+        for (int i = 0; i < steps; i++) {
+            COLORREF c = RGB(GetRValue(top) + (GetRValue(bot) - GetRValue(top)) * i / steps,
+                             GetGValue(top) + (GetGValue(bot) - GetGValue(top)) * i / steps,
+                             GetBValue(top) + (GetBValue(bot) - GetBValue(top)) * i / steps);
+            RECT band = { r.left, r.top + (r.bottom - r.top) * i / steps,
+                          r.right, r.top + (r.bottom - r.top) * (i + 1) / steps + 1 };
+            HBRUSH b = CreateSolidBrush(c); FillRect(dc, &band, b); DeleteObject(b);
+        }
+        HBRUSH glow = CreateSolidBrush(darkMode ? RGB(44,40,30) : RGB(255,240,205));
+        HPEN gp = CreatePen(PS_SOLID, 1, darkMode ? RGB(44,40,30) : RGB(255,240,205));
+        HGDIOBJ ob = SelectObject(dc, glow); HGDIOBJ op = SelectObject(dc, gp);
+        Ellipse(dc, r.right - 420, -260, r.right + 140, 220);
+        SelectObject(dc, ob); SelectObject(dc, op); DeleteObject(glow); DeleteObject(gp);
+#else
         FillRect((HDC)wp, &r, brushBg);
+#endif
         return 1;
     }
     case WM_CTLCOLORSTATIC: {
@@ -1623,7 +1754,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             HGDIOBJ oldBrush = SelectObject(di->hDC, brush);
             HGDIOBJ oldPen = SelectObject(di->hDC, pen);
 #ifdef WITH_MODERN
-            RoundRect(di->hDC, di->rcItem.left, di->rcItem.top, di->rcItem.right, di->rcItem.bottom, 18, 18);
+            {
+                HPEN border = CreatePen(PS_SOLID, 1, primary ? bg : colBorder);
+                SelectObject(di->hDC, border);
+                RoundRect(di->hDC, di->rcItem.left, di->rcItem.top, di->rcItem.right, di->rcItem.bottom, 34, 34);
+                DeleteObject(border);
+            }
 #else
             Rectangle(di->hDC, di->rcItem.left, di->rcItem.top, di->rcItem.right, di->rcItem.bottom);
 #endif
@@ -1745,44 +1881,15 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 #ifdef WITH_MODERN
             NMLVCUSTOMDRAW *cd = (NMLVCUSTOMDRAW*)lp;
             if (cd->nmcd.dwDrawStage == CDDS_PREPAINT)
-                return CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYSUBITEMDRAW;
-            if (cd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT)
-                return CDRF_NOTIFYSUBITEMDRAW;
-            if (cd->nmcd.dwDrawStage == (CDDS_SUBITEM | CDDS_ITEMPREPAINT)) {
+                return CDRF_NOTIFYITEMDRAW;
+            if (cd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) {
                 int idx = (int)cd->nmcd.lItemlParam;
                 if (idx < 0 || idx >= gameCount) return CDRF_DODEFAULT;
-                Game *g = &games[idx];
                 BOOL selected = (ListView_GetItemState(hList, (int)cd->nmcd.dwItemSpec, LVIS_SELECTED) & LVIS_SELECTED) != 0;
-                HBRUSH rowBg = CreateSolidBrush(selected ? (darkMode ? RGB(58,52,34) : RGB(255,238,196)) : colSurface);
-                FillRect(cd->nmcd.hdc, &cd->nmcd.rc, rowBg);
-                DeleteObject(rowBg);
-                RECT cell = cd->nmcd.rc;
-                if (cd->iSubItem == 0) {
-                    SetBkMode(cd->nmcd.hdc, TRANSPARENT);
-                    SetTextColor(cd->nmcd.hdc, colText);
-                    SelectObject(cd->nmcd.hdc, fontModernTitle ? fontModernTitle : fontTitle);
-                    RECT tr = cell; tr.left += 14; tr.right -= 8; tr.bottom = cell.top + 34;
-                    DrawTextW(cd->nmcd.hdc, g->title, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-                    SetTextColor(cd->nmcd.hdc, colMuted);
-                    SelectObject(cd->nmcd.hdc, fontUI);
-                    RECT ar = cell; ar.left += 14; ar.right -= 8; ar.top = cell.top + 32;
-                    DrawTextW(cd->nmcd.hdc, g->app, -1, &ar, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-                } else if (cd->iSubItem == 1) {
-                    SetBkMode(cd->nmcd.hdc, TRANSPARENT);
-                    SetTextColor(cd->nmcd.hdc, colMuted);
-                    SelectObject(cd->nmcd.hdc, fontUI);
-                    RECT tr = cell; tr.left += 8; tr.right -= 8;
-                    DrawTextW(cd->nmcd.hdc, g->app, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-                } else if (cd->iSubItem == 2) {
-                    wchar_t pill[40]; FormatInstalledPill(g, pill, 40);
-                    if (g->installed) DrawPill(cd->nmcd.hdc, cell, pill, colBorder, colText);
-                    else DrawPill(cd->nmcd.hdc, cell, pill, colAccent, RGB(24,20,8));
-                } else if (cd->iSubItem == 3) {
-                    if (g->achievements) DrawPill(cd->nmcd.hdc, cell, L"\U0001F3C6 Trophy", colAccent, RGB(24,20,8));
-                    else DrawPill(cd->nmcd.hdc, cell, L"—", colBorder, colMuted);
-                } else if (cd->iSubItem == 4) {
-                    DrawPill(cd->nmcd.hdc, cell, g->releaseDate[0] ? g->releaseDate : L"—", colBorder, colText);
-                }
+                RECT row = cd->nmcd.rc;
+                RECT client; GetClientRect(hList, &client);
+                row.left = client.left; row.right = client.right;
+                DrawModernCard(cd->nmcd.hdc, row, &games[idx], selected);
                 return CDRF_SKIPDEFAULT;
             }
             return CDRF_DODEFAULT;
