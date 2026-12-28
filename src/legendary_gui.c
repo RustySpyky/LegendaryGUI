@@ -42,7 +42,7 @@
 #define IDC_THEME_LIGHT 1222
 #define IDC_THEME_DARK 1223
 #define IDC_SELF_UPDATE 1224
-#define LGUI_VERSION L"1.5.0"
+#define LGUI_VERSION L"1.6.0"
 #define IDC_VERIFY 1201
 #define IDC_INFO 1202
 #define IDC_MOVE 1203
@@ -137,14 +137,17 @@ static int cmpGame(const void *a, const void *b) {
     int result = 0;
     switch (sortColumn) {
     case 1: result = _wcsicmp(ga->app, gb->app); break;
-    case 2: result = (ga->installed > gb->installed) - (ga->installed < gb->installed); break;
-    case 3: result = (ga->achievements > gb->achievements) - (ga->achievements < gb->achievements); break;
-    case 5:
-        if (!ga->installSize && !gb->installSize) result = 0;
-        else if (!ga->installSize) return 1; /* unknown sizes always last */
-        else if (!gb->installSize) return -1;
-        else result = (ga->installSize > gb->installSize) - (ga->installSize < gb->installSize);
+    case 2: { /* Installed: size for installed games, -- otherwise.
+                 Installed sort by size; uninstalled always last,
+                 whichever direction. */
+        int rankA = ga->installSize > 0 ? 0 : ga->installed ? 1 : 2;
+        int rankB = gb->installSize > 0 ? 0 : gb->installed ? 1 : 2;
+        if (rankA != rankB) return rankA - rankB;
+        if (rankA == 0)
+            result = (ga->installSize > gb->installSize) - (ga->installSize < gb->installSize);
         break;
+    }
+    case 3: result = (ga->achievements > gb->achievements) - (ga->achievements < gb->achievements); break;
     case 4:
         if (!ga->releaseSort && !gb->releaseSort) result = 0;
         else if (!ga->releaseSort) return 1; /* blank dates always last */
@@ -327,8 +330,9 @@ static void LegendaryConfigDir(wchar_t *configDir, size_t cap) {
 /* Installed size from Legendary's local installed.json (install_size,
    bytes). Download size for uninstalled games is NOT cached anywhere:
    it needs each game's manifest (legendary info/install analysis), i.e.
-   per-game network/CLI work for hundreds of games. Column therefore
-   shows installed size only, blank otherwise -- no fake download sizes,
+   per-game network/CLI work for hundreds of games. Installed column
+   therefore shows size for installed games, -- otherwise -- no fake
+   download sizes,
    no slow refresh, no folder scanning. */
 static void ScanInstalledSizes(void) {
     wchar_t configDir[MAX_PATH], path[MAX_PATH];
@@ -430,16 +434,17 @@ static void RenderList(void) {
         item.lParam = i;
         ListView_InsertItem(hList, &item);
         ListView_SetItemText(hList, shown, 1, games[i].app);
-        ListView_SetItemText(hList, shown, 2, games[i].installed ? L"Yes" : L"");
-        ListView_SetItemText(hList, shown, 3, games[i].achievements ? L"Yes" : L"");
-        ListView_SetItemText(hList, shown, 4, games[i].releaseDate[0] ? games[i].releaseDate : L"—");
-        wchar_t sizeText[32] = L"—";
+        wchar_t installedText[32] = L"—";
         if (games[i].installSize > 0) {
             double gib = games[i].installSize / (1024.0 * 1024.0 * 1024.0);
-            if (gib >= 1.0) _snwprintf(sizeText, 31, L"%.2f GiB", gib);
-            else _snwprintf(sizeText, 31, L"%.0f MiB", games[i].installSize / (1024.0 * 1024.0));
+            if (gib >= 1.0) _snwprintf(installedText, 31, L"%.2f GiB", gib);
+            else _snwprintf(installedText, 31, L"%.0f MiB", games[i].installSize / (1024.0 * 1024.0));
+        } else if (games[i].installed) {
+            wcsncpy(installedText, L"Yes", 31); /* installed, size unknown */
         }
-        ListView_SetItemText(hList, shown, 5, sizeText);
+        ListView_SetItemText(hList, shown, 2, installedText);
+        ListView_SetItemText(hList, shown, 3, games[i].achievements ? L"Yes" : L"");
+        ListView_SetItemText(hList, shown, 4, games[i].releaseDate[0] ? games[i].releaseDate : L"—");
         shown++;
     }
     wchar_t status[256];
@@ -1349,12 +1354,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (hHeader) SetWindowTheme(hHeader, L"", L"");
         LVCOLUMNW col; ZeroMemory(&col, sizeof(col)); col.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_FMT;
         col.fmt = LVCFMT_LEFT;
-        col.pszText = L"Game"; col.cx = 340; ListView_InsertColumn(hList, 0, &col);
-        col.pszText = L"App name"; col.cx = 180; ListView_InsertColumn(hList, 1, &col);
-        col.pszText = L"Installed"; col.cx = 85; ListView_InsertColumn(hList, 2, &col);
+        col.pszText = L"Game"; col.cx = 420; ListView_InsertColumn(hList, 0, &col);
+        col.pszText = L"App name"; col.cx = 195; ListView_InsertColumn(hList, 1, &col);
+        col.pszText = L"Installed"; col.cx = 110; ListView_InsertColumn(hList, 2, &col);
         col.pszText = L"Achievements"; col.cx = 115; ListView_InsertColumn(hList, 3, &col);
         col.pszText = L"Epic listed"; col.cx = 105; ListView_InsertColumn(hList, 4, &col);
-        col.pszText = L"Installed size"; col.cx = 110; ListView_InsertColumn(hList, 5, &col);
 
         hRefresh = MakeButton(hwnd, L"Refresh library", 12, 0, 150, IDC_REFRESH);
         hPrimary = MakeButton(hwnd, L"Install", 172, 0, 150, IDC_PRIMARY);
@@ -1645,8 +1649,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmd, int show) {
         if (DeleteFileW(oldPath)) break;
         Sleep(200);
     }
-    /* Default size: 1020x620 logical, wide enough for all six columns
-       (935px total) without horizontal scrolling, but capped at 80% of
+    /* Default size: 1020x620 logical, wide enough for all five columns
+       (945px total) without horizontal scrolling, but capped at 80% of
        the work area so it never dominates small screens (e.g. ROG Ally
        1600x900). Scaled by system DPI (manifest is PerMonitorV2),
        centered. Stateless: no saved position/size. */
