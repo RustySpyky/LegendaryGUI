@@ -7,9 +7,14 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to upload to"
-        required: true
-        default: "v1.0.0"
+        description: "Release tag to upload to (ignored for artifact-only runs)"
+        required: false
+        default: "v1.6.0"
+      artifact_only:
+        description: "Artifact-only test build: upload Actions artifacts, create no release"
+        required: false
+        type: boolean
+        default: true
 
 permissions:
   contents: write
@@ -59,10 +64,22 @@ jobs:
           cd ..
           gcc -Os -s -mwindows -municode -fno-ident -o LegendaryGUI.exe src/legendary_gui.c src/legendary_res.o -lcomctl32 -lshell32 -lole32 -ladvapi32 -ldwmapi -luxtheme
           gcc -Os -s -mwindows -municode -fno-ident -DWITH_DOWNLOADER -o LegendaryGUI-Downloader.exe src/legendary_gui.c src/legendary_res.o -lcomctl32 -lshell32 -lole32 -ladvapi32 -ldwmapi -luxtheme -lwininet -lbcrypt
-          Get-Item LegendaryGUI.exe,LegendaryGUI-Downloader.exe | Format-List Name,Length
-          Get-FileHash LegendaryGUI.exe,LegendaryGUI-Downloader.exe -Algorithm SHA256
+          gcc -Os -s -mwindows -municode -fno-ident -DWITH_DOWNLOADER -DWITH_MODERN -o LegendaryGUI-Modern.exe src/legendary_gui.c src/legendary_res.o -lcomctl32 -lshell32 -lole32 -ladvapi32 -ldwmapi -luxtheme -lwininet -lbcrypt
+          Get-Item LegendaryGUI.exe,LegendaryGUI-Downloader.exe,LegendaryGUI-Modern.exe | Format-List Name,Length
+          Get-FileHash LegendaryGUI.exe,LegendaryGUI-Downloader.exe,LegendaryGUI-Modern.exe -Algorithm SHA256
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: LegendaryGUI-${{ github.run_number }}
+          path: |
+            LegendaryGUI.exe
+            LegendaryGUI-Downloader.exe
+            LegendaryGUI-Modern.exe
+          if-no-files-found: error
 
       - name: Upload to release
+        if: github.event_name == 'push' || inputs.artifact_only == false
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -78,4 +95,4 @@ jobs:
               gh release create $tag --title "LegendaryGUI $tag" --generate-notes
             }
           }
-          gh release upload $tag LegendaryGUI.exe LegendaryGUI-Downloader.exe --clobber
+          gh release upload $tag LegendaryGUI.exe LegendaryGUI-Downloader.exe LegendaryGUI-Modern.exe --clobber

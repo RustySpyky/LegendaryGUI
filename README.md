@@ -2,7 +2,7 @@
 
 A tiny portable Windows GUI for [Legendary](https://github.com/legendary-gl/legendary), the open-source Epic Games Launcher alternative.
 
-**One C file. Two tiny exe variants, about 64 KB and 73 KB. No installer, no Electron, no Python, no config file, no saved state.**
+**One C file. Tiny exe variants. No installer, no Electron, no Python, no config file, no saved state.**
 
 Drop `LegendaryGUI.exe` in a folder, double-click it, and follow the main button — **Get Legendary** if Legendary is missing, **Log in** if it is not authenticated, then **Refresh library** — and install / launch / update / uninstall games without memorising app-name hashes or CLI flags.
 
@@ -12,8 +12,9 @@ Drop `LegendaryGUI.exe` in a folder, double-click it, and follow the main button
 |---|---|---|
 | `LegendaryGUI.exe` | **None of its own** | You already have Legendary and want the smallest, offline GUI. This is the default choice. |
 | `LegendaryGUI-Downloader.exe` | **Yes, click-only** | You want the GUI to fetch/update `legendary_windows_x64.exe` from Legendary's official GitHub Releases into the current folder. |
+| `LegendaryGUI-Modern.exe` | **Yes, click-only** | Touch-first variant for handhelds such as the ROG Ally: tall pill rows (trophy / Epic-listed date / size-or-Install), double-tap to launch or install, long-press for a Material bottom sheet of game options. Downloader-only — there is no offline Modern. Committed after v1.6.0; not in a public release yet, test builds come from GitHub Actions artifacts. |
 
-Both variants have the same library GUI, custom install folder, achievements filter, shortcuts, and light/dark themes. The Downloader variant only adds **Update Legendary** and **Update LegendaryGUI** (self-update) items to the Tools menu. It does not phone home on startup; network access happens only when you click one of those and confirm the download. **Update Legendary** first checks the installed Legendary version (`-V`) against the latest release and says so if already current, otherwise confirms current → latest before downloading. It verifies the GitHub release SHA-256 digest when available, backs up the previous Legendary exe as `.bak`, and self-update renames the running exe to `.old`, moves the new one into place, and relaunches.
+All variants share the same library data, custom install folder, achievements filter, shortcuts, and light/dark themes. Downloader and Modern add **Update Legendary** and **Update LegendaryGUI** (self-update) items to the Tools menu; each self-updates to its own asset, so Modern stays Modern. The Game menu button remains in Modern alongside the long-press bottom sheet. It does not phone home on startup; network access happens only when you click one of those and confirm the download. **Update Legendary** first checks the installed Legendary version (`-V`) against the latest release and says so if already current, otherwise confirms current → latest before downloading. It verifies the GitHub release SHA-256 digest when available, backs up the previous Legendary exe as `.bak`, and self-update renames the running exe to `.old`, moves the new one into place, and relaunches.
 
 ![LegendaryGUI icon](src/icon.png)
 
@@ -79,7 +80,7 @@ Shortcut creation is intentionally simple. For installed games it looks in the m
 
 ## Build
 
-GitHub Actions builds both `LegendaryGUI.exe` and `LegendaryGUI-Downloader.exe` on Windows and uploads them to the GitHub Release for each `v*` tag. Exes are not committed to source.
+GitHub Actions builds `LegendaryGUI.exe`, `LegendaryGUI-Downloader.exe`, and `LegendaryGUI-Modern.exe` on Windows. Tag builds upload them to the GitHub Release; manual artifact-only runs upload Actions artifacts and create no release. Exes are not committed to source.
 
 Cross-compile from Linux with MinGW-w64:
 
@@ -94,6 +95,11 @@ x86_64-w64-mingw32-gcc -Os -s -mwindows -municode -fno-ident \
 # Downloader variant:
 x86_64-w64-mingw32-gcc -Os -s -mwindows -municode -fno-ident -DWITH_DOWNLOADER \
   -o LegendaryGUI-Downloader.exe src/legendary_gui.c src/legendary_res.o \
+  -lcomctl32 -lshell32 -lole32 -ladvapi32 -ldwmapi -luxtheme -lwininet -lbcrypt
+
+# Modern variant (Downloader-only, touch-first):
+x86_64-w64-mingw32-gcc -Os -s -mwindows -municode -fno-ident -DWITH_DOWNLOADER -DWITH_MODERN \
+  -o LegendaryGUI-Modern.exe src/legendary_gui.c src/legendary_res.o \
   -lcomctl32 -lshell32 -lole32 -ladvapi32 -ldwmapi -luxtheme -lwininet -lbcrypt
 ```
 
