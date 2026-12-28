@@ -112,6 +112,7 @@ static HWND sheetButtons[8];
 static POINT longPressPoint = {0, 0};
 static int longPressItem = -1;
 static void ShowBottomSheet(HWND hwnd);
+static void LayoutBottomSheet(HWND hwnd);
 static void HideBottomSheet(void);
 #endif
 static int sortColumn = 0;
@@ -1858,9 +1859,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         HMENU menu = CreatePopupMenu();
         BuildGameMenu(menu);
         int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, x, y, 0, hwnd, NULL);
-#endif
         DestroyMenu(menu);
         DispatchMenuCmd(hwnd, cmd);
+#endif
         return 0;
     }
     case WM_DESTROY:
