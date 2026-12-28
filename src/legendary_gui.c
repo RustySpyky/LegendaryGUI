@@ -42,7 +42,28 @@
 #define IDC_THEME_LIGHT 1222
 #define IDC_THEME_DARK 1223
 #define IDC_SELF_UPDATE 1224
+#define IDC_SHEET_CLOSE 1230
+#define IDT_LONG_PRESS 1231
 #define LGUI_VERSION L"1.6.0"
+/* Modern is a Downloader-only third variant: touch-first pill rows and a
+   long-press bottom sheet for the ROG Ally. There is deliberately no
+   offline Modern; WITH_MODERN implies WITH_DOWNLOADER. */
+#ifdef WITH_MODERN
+#ifndef WITH_DOWNLOADER
+#define WITH_DOWNLOADER
+#endif
+#define LGUI_VARIANT_NAME L"Modern"
+#define LGUI_SELF_ASSET "LegendaryGUI-Modern.exe"
+#define LGUI_SELF_ASSET_W L"LegendaryGUI-Modern.exe"
+#elif defined(WITH_DOWNLOADER)
+#define LGUI_VARIANT_NAME L"Downloader"
+#define LGUI_SELF_ASSET "LegendaryGUI-Downloader.exe"
+#define LGUI_SELF_ASSET_W L"LegendaryGUI-Downloader.exe"
+#else
+#define LGUI_VARIANT_NAME L""
+#define LGUI_SELF_ASSET "LegendaryGUI.exe"
+#define LGUI_SELF_ASSET_W L"LegendaryGUI.exe"
+#endif
 #define IDC_VERIFY 1201
 #define IDC_INFO 1202
 #define IDC_MOVE 1203
@@ -84,6 +105,15 @@ static int themeOverride = 0; /*0 auto 1 light 2 dark*/
 static COLORREF colBg, colSurface, colText, colMuted, colAccent, colBorder;
 static HBRUSH brushBg = NULL, brushSurface = NULL;
 static HFONT fontUI = NULL, fontTitle = NULL;
+#ifdef WITH_MODERN
+static HFONT fontModernTitle = NULL, fontPill = NULL;
+static HWND hSheet = NULL, hSheetTitle = NULL;
+static HWND sheetButtons[8];
+static POINT longPressPoint = {0, 0};
+static int longPressItem = -1;
+static void ShowBottomSheet(HWND hwnd);
+static void HideBottomSheet(void);
+#endif
 static int sortColumn = 0;
 static BOOL sortAscending = TRUE;
 
@@ -925,9 +955,9 @@ static void FindIconExeRecursive(const wchar_t *dir, int depth, wchar_t *best, u
 #include <wininet.h>
 #include <bcrypt.h>
 static BOOL HttpGet(const wchar_t *url, char **out, DWORD *outLen) {
-    HINTERNET net = InternetOpenW(L"LegendaryGUI-Downloader", INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL, 0);
+    HINTERNET net = InternetOpenW(L"LegendaryGUI-" LGUI_VARIANT_NAME, INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL, 0);
     if (!net) return FALSE;
-    const wchar_t *headers = L"Accept: application/vnd.github+json\r\nUser-Agent: LegendaryGUI-Downloader\r\n";
+    const wchar_t *headers = L"Accept: application/vnd.github+json\r\nUser-Agent: LegendaryGUI-" LGUI_VARIANT_NAME "\r\n";
     HINTERNET req = InternetOpenUrlW(net, url, headers, (DWORD)-1L, INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE | INTERNET_FLAG_SECURE, 0);
     if (!req) { InternetCloseHandle(net); return FALSE; }
     DWORD cap = 1 << 20, len = 0;
@@ -1119,12 +1149,12 @@ static void SelfUpdate(HWND hwnd) {
     }
     wchar_t tag[128] = L"", url[2048] = L"", digest[256] = L"";
     JsonStringAfter(json, "\"tag_name\"", tag, 128);
-    char *asset = strstr(json, "\"LegendaryGUI-Downloader.exe\"");
+    char *asset = strstr(json, "\"" LGUI_SELF_ASSET "\"");
     BOOL found = asset && JsonStringAfter(asset, "\"browser_download_url\"", url, 2048);
     if (asset) JsonStringAfter(asset, "\"digest\"", digest, 256);
     free(json);
     if (!found || !tag[0]) {
-        MessageBoxW(hwnd, L"Latest LegendaryGUI release has no LegendaryGUI-Downloader.exe asset.", L"LegendaryGUI update", MB_OK | MB_ICONERROR);
+        MessageBoxW(hwnd, L"Latest LegendaryGUI release has no " LGUI_SELF_ASSET_W L" asset.", L"LegendaryGUI update", MB_OK | MB_ICONERROR);
         return;
     }
     int latest[3], current[3];
@@ -1280,7 +1310,119 @@ static void Layout(HWND hwnd) {
     int w = r.right, h = r.bottom;
     MoveWindow(hList, 12, 140, w - 24, h - 140 - 92, TRUE);
     MoveWindow(hStatus, 12, h - 30, w - 24, 22, TRUE);
+#ifdef WITH_MODERN
+    LayoutBottomSheet(hwnd);
+#endif
 }
+
+
+#ifdef WITH_MODERN
+/* --- Modern variant: Material/flat pill rows, touch targets, bottom sheet.
+   Same data, same Legendary commands; only presentation and gestures differ.
+   Classic offline/Downloader builds compile none of this. --- */
+static void FormatInstalledPill(Game *g, wchar_t *out, size_t cap) {
+    if (g->installSize > 0) {
+        double gib = g->installSize / (1024.0 * 1024.0 * 1024.0);
+        if (gib >= 1.0) _snwprintf(out, cap - 1, L"%.2f GiB", gib);
+        else _snwprintf(out, cap - 1, L"%.0f MiB", g->installSize / (1024.0 * 1024.0));
+    } else if (g->installed) {
+        wcsncpy(out, L"Installed", cap - 1);
+    } else {
+        wcsncpy(out, L"Install", cap - 1);
+    }
+    out[cap - 1] = 0;
+}
+
+static void DrawPill(HDC dc, RECT cell, const wchar_t *text, COLORREF bg, COLORREF fg) {
+    RECT pill = cell;
+    pill.left += 6; pill.right -= 6;
+    pill.top += (cell.bottom - cell.top - 30) / 2;
+    pill.bottom = pill.top + 30;
+    HBRUSH brush = CreateSolidBrush(bg);
+    HPEN pen = CreatePen(PS_SOLID, 1, bg);
+    HGDIOBJ ob = SelectObject(dc, brush);
+    HGDIOBJ op = SelectObject(dc, pen);
+    RoundRect(dc, pill.left, pill.top, pill.right, pill.bottom, 30, 30);
+    SelectObject(dc, ob); SelectObject(dc, op);
+    DeleteObject(brush); DeleteObject(pen);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, fg);
+    SelectObject(dc, fontPill ? fontPill : fontTitle);
+    DrawTextW(dc, text, -1, &pill, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+}
+
+static void HideBottomSheet(void) {
+    if (hSheet) ShowWindow(hSheet, SW_HIDE);
+}
+
+static void LayoutBottomSheet(HWND hwnd) {
+    if (!hSheet) return;
+    RECT r; GetClientRect(hwnd, &r);
+    int sheetH = 168;
+    int y = r.bottom - 92 - sheetH;
+    if (y < 140) y = 140;
+    MoveWindow(hSheet, 12, y, r.right - 24, sheetH, TRUE);
+    MoveWindow(hSheetTitle, 16, 10, r.right - 56, 28, TRUE);
+    int bw = (r.right - 24 - 32 - 3 * 10) / 4;
+    for (int i = 0; i < 8; i++) {
+        if (!sheetButtons[i]) continue;
+        int col = i % 4, row = i / 4;
+        MoveWindow(sheetButtons[i], 16 + col * (bw + 10), 48 + row * 56, bw, 46, TRUE);
+    }
+}
+
+static void ShowBottomSheet(HWND hwnd) {
+    Game *g = SelectedGame();
+    if (!g || !hSheet) return;
+    wchar_t title[420];
+    _snwprintf(title, 419, L"%s  ·  %s", g->title, g->installed ? L"installed" : L"not installed");
+    SetWindowTextW(hSheetTitle, title);
+    SetWindowTextW(sheetButtons[0], g->installed ? L"Launch" : L"Install");
+    EnableWindow(sheetButtons[1], g->installed); /* Update / Repair */
+    EnableWindow(sheetButtons[2], g->installed); /* Verify */
+    EnableWindow(sheetButtons[4], g->installed); /* Sync saves */
+    EnableWindow(sheetButtons[6], g->installed); /* Uninstall */
+    LayoutBottomSheet(hwnd);
+    ShowWindow(hSheet, SW_SHOW);
+    BringWindowToTop(hSheet);
+    InvalidateRect(hSheet, NULL, TRUE);
+}
+
+static LRESULT CALLBACK ModernListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
+                                       UINT_PTR id, DWORD_PTR data) {
+    (void)id; (void)data;
+    HWND parent = GetParent(hwnd);
+    if (msg == WM_LBUTTONDOWN) {
+        LVHITTESTINFO hit; ZeroMemory(&hit, sizeof(hit));
+        hit.pt.x = (short)LOWORD(lp); hit.pt.y = (short)HIWORD(lp);
+        longPressItem = ListView_HitTest(hwnd, &hit);
+        longPressPoint = hit.pt;
+        if (longPressItem >= 0) SetTimer(hwnd, IDT_LONG_PRESS, 550, NULL);
+    } else if (msg == WM_LBUTTONUP || msg == WM_MOUSELEAVE) {
+        KillTimer(hwnd, IDT_LONG_PRESS);
+        longPressItem = -1;
+    } else if (msg == WM_MOUSEMOVE && longPressItem >= 0) {
+        int dx = (short)LOWORD(lp) - longPressPoint.x;
+        int dy = (short)HIWORD(lp) - longPressPoint.y;
+        if (dx * dx + dy * dy > 144) { /* moved: it is a scroll/drag, not a press */
+            KillTimer(hwnd, IDT_LONG_PRESS);
+            longPressItem = -1;
+        }
+    } else if (msg == WM_TIMER && wp == IDT_LONG_PRESS) {
+        KillTimer(hwnd, IDT_LONG_PRESS);
+        if (longPressItem >= 0) {
+            ListView_SetItemState(hwnd, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
+            ListView_SetItemState(hwnd, longPressItem, LVIS_SELECTED | LVIS_FOCUSED,
+                                  LVIS_SELECTED | LVIS_FOCUSED);
+            UpdatePrimaryButton();
+            ShowBottomSheet(parent);
+        }
+        longPressItem = -1;
+        return 0;
+    }
+    return DefSubclassProc(hwnd, msg, wp, lp);
+}
+#endif
 
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
@@ -1288,6 +1430,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         DetectTheme();
         fontUI = CreateFontW(-15, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
         fontTitle = CreateFontW(-15, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+#ifdef WITH_MODERN
+        fontModernTitle = CreateFontW(-19, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+        fontPill = CreateFontW(-14, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+#endif
         HFONT font = fontUI;
         wchar_t selfPath[MAX_PATH] = L"", selfDir[MAX_PATH] = L"", defaultExe[MAX_PATH] = L"legendary.exe";
         GetModuleFileNameW(NULL, selfPath, MAX_PATH);
@@ -1312,7 +1458,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 HANDLE find = FindFirstFileW(pattern, &fd);
                 if (find != INVALID_HANDLE_VALUE) {
                     do {
-                        if (_wcsicmp(fd.cFileName, L"LegendaryGUI.exe") != 0) {
+                        if (_wcsicmp(fd.cFileName, L"LegendaryGUI.exe") != 0 &&
+                            _wcsicmp(fd.cFileName, L"LegendaryGUI-Downloader.exe") != 0 &&
+                            _wcsicmp(fd.cFileName, L"LegendaryGUI-Modern.exe") != 0) {
                             _snwprintf(defaultExe, MAX_PATH - 1, L"%s\\%s", selfDir, fd.cFileName);
                             break;
                         }
@@ -1341,6 +1489,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         hList = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
                                 12, 140, 900, 382, hwnd, (HMENU)IDC_LIST, NULL, NULL);
         ListView_SetExtendedListViewStyle(hList, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+#ifdef WITH_MODERN
+        /* Tall touch rows: a 1x58 image list sets report-view row height. */
+        HIMAGELIST rowHeight = ImageList_Create(1, 58, ILC_COLOR32, 1, 1);
+        if (rowHeight) ListView_SetImageList(hList, rowHeight, LVSIL_SMALL);
+        SetWindowSubclass(hList, ModernListProc, 1, 0);
+#endif
         ListView_SetBkColor(hList, colSurface);
         ListView_SetTextBkColor(hList, colSurface);
         ListView_SetTextColor(hList, colText);
@@ -1354,17 +1508,39 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (hHeader) SetWindowTheme(hHeader, L"", L"");
         LVCOLUMNW col; ZeroMemory(&col, sizeof(col)); col.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_FMT;
         col.fmt = LVCFMT_LEFT;
+#ifdef WITH_MODERN
+        col.pszText = L"Game"; col.cx = 430; ListView_InsertColumn(hList, 0, &col);
+        col.pszText = L"App name"; col.cx = 150; ListView_InsertColumn(hList, 1, &col);
+        col.pszText = L"Size / Install"; col.cx = 130; ListView_InsertColumn(hList, 2, &col);
+        col.pszText = L"Trophy"; col.cx = 130; ListView_InsertColumn(hList, 3, &col);
+        col.pszText = L"Epic listed"; col.cx = 105; ListView_InsertColumn(hList, 4, &col);
+#else
         col.pszText = L"Game"; col.cx = 420; ListView_InsertColumn(hList, 0, &col);
         col.pszText = L"App name"; col.cx = 195; ListView_InsertColumn(hList, 1, &col);
         col.pszText = L"Installed"; col.cx = 110; ListView_InsertColumn(hList, 2, &col);
         col.pszText = L"Achievements"; col.cx = 115; ListView_InsertColumn(hList, 3, &col);
         col.pszText = L"Epic listed"; col.cx = 105; ListView_InsertColumn(hList, 4, &col);
+#endif
 
         hRefresh = MakeButton(hwnd, L"Refresh library", 12, 0, 150, IDC_REFRESH);
         hPrimary = MakeButton(hwnd, L"Install", 172, 0, 150, IDC_PRIMARY);
         MakeButton(hwnd, L"Game \u25BE", 332, 0, 110, IDC_GAME_MENU);
         MakeButton(hwnd, L"Tools \u25BE", 452, 0, 110, IDC_TOOLS_MENU);
         EnableWindow(hPrimary, FALSE);
+#ifdef WITH_MODERN
+        /* Material bottom sheet: big touch targets for the selected game.
+           Game menu button stays as the discoverable route to the same menu. */
+        hSheet = CreateWindowW(L"STATIC", L"", WS_CHILD | SS_LEFT, 12, 0, 900, 168, hwnd, NULL, NULL, NULL);
+        hSheetTitle = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE, 16, 10, 800, 28, hSheet, NULL, NULL, NULL);
+        const wchar_t *sheetLabels[8] = { L"Launch", L"Update / Repair", L"Verify files", L"Info",
+                                          L"Sync saves...", L"Desktop shortcut", L"Uninstall...", L"Close" };
+        const int sheetIds[8] = { IDC_PRIMARY, IDC_UPDATE, IDC_VERIFY, IDC_INFO,
+                                  IDC_SYNC_SAVES, IDC_SHORTCUT, IDC_UNINSTALL, IDC_SHEET_CLOSE };
+        for (int i = 0; i < 8; i++)
+            sheetButtons[i] = CreateWindowW(L"BUTTON", sheetLabels[i], WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                                            16, 48, 200, 46, hSheet, (HMENU)(INT_PTR)sheetIds[i], NULL, NULL);
+        ShowWindow(hSheet, SW_HIDE);
+#endif
         hStatus = MakeLabel(hwnd, L"Ready. Refresh library to load games.", 12, 0, 800);
         HWND children[] = {hExe,hBase,hSearch,hInstalledOnly,hAchievementsOnly,hOverrideBase,hList,hStatus,
             GetDlgItem(hwnd,IDC_FOLDER),GetDlgItem(hwnd,IDC_REFRESH),hPrimary,
@@ -1372,6 +1548,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         for (int i = 0; i < (int)(sizeof(children)/sizeof(children[0])); i++) {
             if (children[i]) SendMessageW(children[i], WM_SETFONT, (WPARAM)font, TRUE);
         }
+#ifdef WITH_MODERN
+        if (hSheetTitle) SendMessageW(hSheetTitle, WM_SETFONT, (WPARAM)fontModernTitle, TRUE);
+        for (int i = 0; i < 8; i++)
+            if (sheetButtons[i]) SendMessageW(sheetButtons[i], WM_SETFONT, (WPARAM)font, TRUE);
+#endif
         Layout(hwnd);
         UpdateOnboarding();
         return 0;
@@ -1440,7 +1621,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             HPEN pen = CreatePen(PS_SOLID, 1, bg);
             HGDIOBJ oldBrush = SelectObject(di->hDC, brush);
             HGDIOBJ oldPen = SelectObject(di->hDC, pen);
+#ifdef WITH_MODERN
+            RoundRect(di->hDC, di->rcItem.left, di->rcItem.top, di->rcItem.right, di->rcItem.bottom, 18, 18);
+#else
             Rectangle(di->hDC, di->rcItem.left, di->rcItem.top, di->rcItem.right, di->rcItem.bottom);
+#endif
             SelectObject(di->hDC, oldBrush); SelectObject(di->hDC, oldPen);
             DeleteObject(brush); DeleteObject(pen);
             SetBkMode(di->hDC, TRANSPARENT);
@@ -1487,6 +1672,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             } else RefreshLibrary(hwnd);
         }
         else if (id == IDC_PRIMARY) { Game *g = SelectedGame(); if (g) RunForSelected(hwnd, g->installed ? IDC_LAUNCH : IDC_INSTALL); }
+#ifdef WITH_MODERN
+        else if (id == IDC_SHEET_CLOSE) HideBottomSheet();
+#endif
         else if (id == IDC_GAME_MENU) ShowGameMenu(hwnd);
         else if (id == IDC_TOOLS_MENU) ShowToolsMenu(hwnd);
         else if (id == IDC_AUTH) RunConsole(hwnd, L"Legendary Auth", L"auth", TRUE, TRUE);
@@ -1553,6 +1741,51 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return CDRF_DODEFAULT;
         }
         if (nm->idFrom == IDC_LIST && nm->code == NM_CUSTOMDRAW) {
+#ifdef WITH_MODERN
+            NMLVCUSTOMDRAW *cd = (NMLVCUSTOMDRAW*)lp;
+            if (cd->nmcd.dwDrawStage == CDDS_PREPAINT)
+                return CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYSUBITEMDRAW;
+            if (cd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT)
+                return CDRF_NOTIFYSUBITEMDRAW;
+            if (cd->nmcd.dwDrawStage == (CDDS_SUBITEM | CDDS_ITEMPREPAINT)) {
+                int idx = (int)cd->nmcd.lItemlParam;
+                if (idx < 0 || idx >= gameCount) return CDRF_DODEFAULT;
+                Game *g = &games[idx];
+                BOOL selected = (ListView_GetItemState(hList, (int)cd->nmcd.dwItemSpec, LVIS_SELECTED) & LVIS_SELECTED) != 0;
+                HBRUSH rowBg = CreateSolidBrush(selected ? (darkMode ? RGB(58,52,34) : RGB(255,238,196)) : colSurface);
+                FillRect(cd->nmcd.hdc, &cd->nmcd.rc, rowBg);
+                DeleteObject(rowBg);
+                RECT cell = cd->nmcd.rc;
+                if (cd->iSubItem == 0) {
+                    SetBkMode(cd->nmcd.hdc, TRANSPARENT);
+                    SetTextColor(cd->nmcd.hdc, colText);
+                    SelectObject(cd->nmcd.hdc, fontModernTitle ? fontModernTitle : fontTitle);
+                    RECT tr = cell; tr.left += 14; tr.right -= 8; tr.bottom = cell.top + 34;
+                    DrawTextW(cd->nmcd.hdc, g->title, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                    SetTextColor(cd->nmcd.hdc, colMuted);
+                    SelectObject(cd->nmcd.hdc, fontUI);
+                    RECT ar = cell; ar.left += 14; ar.right -= 8; ar.top = cell.top + 32;
+                    DrawTextW(cd->nmcd.hdc, g->app, -1, &ar, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                } else if (cd->iSubItem == 1) {
+                    SetBkMode(cd->nmcd.hdc, TRANSPARENT);
+                    SetTextColor(cd->nmcd.hdc, colMuted);
+                    SelectObject(cd->nmcd.hdc, fontUI);
+                    RECT tr = cell; tr.left += 8; tr.right -= 8;
+                    DrawTextW(cd->nmcd.hdc, g->app, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                } else if (cd->iSubItem == 2) {
+                    wchar_t pill[40]; FormatInstalledPill(g, pill, 40);
+                    if (g->installed) DrawPill(cd->nmcd.hdc, cell, pill, colBorder, colText);
+                    else DrawPill(cd->nmcd.hdc, cell, pill, colAccent, RGB(24,20,8));
+                } else if (cd->iSubItem == 3) {
+                    if (g->achievements) DrawPill(cd->nmcd.hdc, cell, L"\U0001F3C6 Trophy", colAccent, RGB(24,20,8));
+                    else DrawPill(cd->nmcd.hdc, cell, L"—", colBorder, colMuted);
+                } else if (cd->iSubItem == 4) {
+                    DrawPill(cd->nmcd.hdc, cell, g->releaseDate[0] ? g->releaseDate : L"—", colBorder, colText);
+                }
+                return CDRF_SKIPDEFAULT;
+            }
+            return CDRF_DODEFAULT;
+#else
             NMLVCUSTOMDRAW *cd = (NMLVCUSTOMDRAW*)lp;
             if (cd->nmcd.dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
             if (cd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) {
@@ -1562,6 +1795,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 return CDRF_NEWFONT;
             }
             return CDRF_DODEFAULT;
+#endif
         }
         if (nm->idFrom == IDC_LIST && nm->code == LVN_ITEMCHANGED) UpdatePrimaryButton();
         if (nm->idFrom == IDC_LIST && nm->code == LVN_COLUMNCLICK) {
@@ -1575,6 +1809,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             RenderList();
             if (hHeader) InvalidateRect(hHeader, NULL, TRUE);
         }
+        /* Double-click / double-tap: launch if installed, install otherwise. */
         if (nm->idFrom == IDC_LIST && nm->code == NM_DBLCLK) {
             Game *g = SelectedGame();
             if (g) RunForSelected(hwnd, g->installed ? IDC_LAUNCH : IDC_INSTALL);
@@ -1615,9 +1850,15 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 ListView_SetItemState(hList, item, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
             }
         }
+#ifdef WITH_MODERN
+        (void)x; (void)y;
+        ShowBottomSheet(hwnd);
+        return 0;
+#else
         HMENU menu = CreatePopupMenu();
         BuildGameMenu(menu);
         int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, x, y, 0, hwnd, NULL);
+#endif
         DestroyMenu(menu);
         DispatchMenuCmd(hwnd, cmd);
         return 0;
@@ -1667,7 +1908,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmd, int show) {
     int winX = work.left + (workW - winW) / 2;
     int winY = work.top + (workH - winH) / 2;
     HWND hwnd = CreateWindowW(L"LegendaryGUI",
-#ifdef WITH_DOWNLOADER
+#ifdef WITH_MODERN
+                              L"Legendary GUI v" LGUI_VERSION L" (Modern)",
+#elif defined(WITH_DOWNLOADER)
                               L"Legendary GUI v" LGUI_VERSION L" (Downloader)",
 #else
                               L"Legendary GUI v" LGUI_VERSION,
